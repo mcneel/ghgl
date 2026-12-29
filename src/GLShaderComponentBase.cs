@@ -107,6 +107,9 @@ namespace ghgl
         // One time setup function to get the OpenGL functions initialized for use
         private void DisplayPipeline_DrawForeground(object sender, DrawEventArgs e)
         {
+            // Slang shaders do not need this, and it can only be done when Rhino uses OpenGL
+            if (e.Display.Technology != DisplayTechnology.OpenGL)
+                return;
             DisplayPipeline.DrawForeground -= DisplayPipeline_DrawForeground;
             if (!OpenGL.Initialized)
                 OpenGL.Initialize();
@@ -211,6 +214,20 @@ namespace ghgl
             {
                 Rhino.Display.DisplayPipeline.PostDrawObjects += PostDrawObjects;
                 _conduitEnabled = true;
+            }
+
+            if (_model.Language == ShaderLanguage.Slang)
+            {
+                SolveSlang(data, startIndex);
+                return;
+            }
+
+            var technology = SlangShader.ViewportTechnology;
+            if (technology != DisplayTechnology.None && technology != DisplayTechnology.OpenGL)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
+                    $"GLSL shaders are only drawn when Rhino uses OpenGL. It is currently using {technology}. Slang shaders work with either");
+                return;
             }
 
             if (!ActivateGlContext())
@@ -562,6 +579,52 @@ namespace ghgl
             }
         }
 
+        /// <summary>
+        /// Meshes to draw, or null if this component does not have an input for them
+        /// </summary>
+        protected virtual List<Mesh> GetMeshes(IGH_DataAccess data) => null;
+
+        void SolveSlang(IGH_DataAccess data, int startIndex)
+        {
+            if (data.Iteration == 0)
+            {
+                _model.Slang.ClearInputs();
+                if (!_model.CompileProgram())
+                {
+                    foreach (var err in _model.AllCompileErrors())
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, err.ToString());
+                }
+                foreach (var output in Params.Output)
+                {
+                    if (output.Recipients.Count > 0)
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"The {output.Name} output is not available with Slang shaders");
+                }
+            }
+
+            var inputs = new Dictionary<string, List<IGH_Goo>>();
+            for (int i = startIndex; i < Params.Input.Count; i++)
+            {
+                var goo = new List<IGH_Goo>();
+                if (Params.Input[i].Access == GH_ParamAccess.item)
+                {
+                    IGH_Goo item = null;
+                    if (data.GetData(i, ref item))
+                        goo.Add(item);
+                }
+                else
+                    data.GetDataList(i, goo);
+
+                string name = Params.Input[i].NickName;
+                int bracket = name.IndexOf('[');
+                inputs[bracket < 0 ? name : name.Substring(0, bracket)] = goo;
+            }
+
+            string documentPath = OnPingDocument()?.FilePath;
+            string folder = string.IsNullOrWhiteSpace(documentPath) ? null : System.IO.Path.GetDirectoryName(documentPath);
+            foreach (string problem in _model.Slang.SetInputs(data.Iteration, inputs, GetMeshes(data), _model.DrawMode, _model.VertexCount, folder))
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, problem);
+        }
+
         static Point2f[] GooListToPoint2fArray(List<IGH_Goo> list)
         {
             int count = list.Count;
@@ -707,6 +770,19 @@ namespace ghgl
             Attributes = new GlShaderComponentAttributes(this, OpenEditor);
         }
 
+        void AppendLanguageHelper(System.Windows.Forms.ToolStripMenuItem parent, string name, ShaderLanguage language)
+        {
+            var tsi_sub = new System.Windows.Forms.ToolStripMenuItem(name, null, (s, e) => {
+                if (_model.Language == language)
+                    return;
+                _model.Language = language;
+                OnPingDocument()?.Modified();
+                ExpireSolution(true);
+            });
+            tsi_sub.Checked = _model.Language == language;
+            parent.DropDown.Items.Add(tsi_sub);
+        }
+
         void AppendModeHelper(System.Windows.Forms.ToolStripMenuItem parent, string name, uint mode)
         {
             var tsi_sub = new System.Windows.Forms.ToolStripMenuItem(name, null, (s, e) => {
@@ -724,6 +800,14 @@ namespace ghgl
             var tsi = new System.Windows.Forms.ToolStripMenuItem("&Edit code...", null, (sender, e) => { OpenEditor(); });
             tsi.Font = new System.Drawing.Font(tsi.Font, System.Drawing.FontStyle.Bold);
             menu.Items.Add(tsi);
+
+            tsi = new System.Windows.Forms.ToolStripMenuItem("Shading Language");
+            // the editor is for one language
+            tsi.Enabled = _activeEditor == null;
+            AppendLanguageHelper(tsi, "Slang", ShaderLanguage.Slang);
+            AppendLanguageHelper(tsi, "GLSL (OpenGL only)", ShaderLanguage.Glsl);
+            menu.Items.Add(tsi);
+            bool isSlang = _model.Language == ShaderLanguage.Slang;
 
             tsi = new System.Windows.Forms.ToolStripMenuItem("Sort Order");
             for(int i=1; i<=10; i++)
@@ -759,14 +843,32 @@ namespace ghgl
                 //AppendModeHelper(tsi, "GL_QUADS", OpenGL.GL_QUADS);
                 //AppendModeHelper(tsi, "GL_QUAD_STRIP", OpenGL.GL_QUAD_STRIP);
                 //AppendModeHelper(tsi, "GL_POLYGON", OpenGL.GL_POLYGON);
-                AppendModeHelper(tsi, "GL_LINES_ADJACENCY", OpenGL.GL_LINES_ADJACENCY);
-                AppendModeHelper(tsi, "GL_LINE_STRIP_ADJACENCY", OpenGL.GL_LINE_STRIP_ADJACENCY);
-                AppendModeHelper(tsi, "GL_TRIANGLES_ADJACENCY", OpenGL.GL_TRIANGLES_ADJACENCY);
-                AppendModeHelper(tsi, "GL_TRIANGLE_STRIP_ADJACENCY", OpenGL.GL_TRIANGLE_STRIP_ADJACENCY);
+                if (!isSlang)
+                {
+                    // these are only useful with a geometry shader
+                    AppendModeHelper(tsi, "GL_LINES_ADJACENCY", OpenGL.GL_LINES_ADJACENCY);
+                    AppendModeHelper(tsi, "GL_LINE_STRIP_ADJACENCY", OpenGL.GL_LINE_STRIP_ADJACENCY);
+                    AppendModeHelper(tsi, "GL_TRIANGLES_ADJACENCY", OpenGL.GL_TRIANGLES_ADJACENCY);
+                    AppendModeHelper(tsi, "GL_TRIANGLE_STRIP_ADJACENCY", OpenGL.GL_TRIANGLE_STRIP_ADJACENCY);
+                }
                 // Not yet, this may require a completely different component
                 //AppendModeHelper(tsi, "GL_PATCHES", OpenGL.GL_PATCHES);
             }
             menu.Items.Add(tsi);
+
+            if (isSlang && isGenericGLComponent) // a mesh has its own vertex count
+            {
+                bool hasInput = Params.Input.Exists(p => p.NickName == SlangIteration.VertexCountName && p.VolatileDataCount > 0);
+                tsi = new System.Windows.Forms.ToolStripMenuItem(hasInput ? "Vertex Count (set by input)" : "Vertex Count");
+                tsi.Enabled = !hasInput;
+                var automatic = new System.Windows.Forms.ToolStripMenuItem("Automatic", null, (s, e) => SetVertexCount(0));
+                automatic.ToolTipText = "Use the length of the lists for the vertex inputs";
+                automatic.Checked = _model.VertexCount == 0;
+                tsi.DropDown.Items.Add(automatic);
+                string count = _model.VertexCount > 0 ? _model.VertexCount.ToString() : "";
+                Menu_AppendTextItem(tsi.DropDown, count, VertexCountKeyDown, VertexCountTextChanged, true, 200, true);
+                menu.Items.Add(tsi);
+            }
 
             tsi = new System.Windows.Forms.ToolStripMenuItem("glLineWidth");
             Menu_AppendTextItem(tsi.DropDown, $"{_model.glLineWidth:F2}", (s, e) => MenuKeyDown(s, e, true), Menu_SingleDoubleValueTextChanged, true, 200, true);
@@ -789,8 +891,52 @@ namespace ghgl
             tsi.Checked = _model.DepthWritingEnabled;
             menu.Items.Add(tsi);
 
-            tsi = new System.Windows.Forms.ToolStripMenuItem("Export...", null, (sender, e) => { Export(); });
-            menu.Items.Add(tsi);
+            if (!isSlang)
+            {
+                // WebGL needs GLSL
+                tsi = new System.Windows.Forms.ToolStripMenuItem("Export...", null, (sender, e) => { Export(); });
+                menu.Items.Add(tsi);
+            }
+        }
+
+        void SetVertexCount(int count)
+        {
+            if (_model.VertexCount == count)
+                return;
+            _model.VertexCount = count;
+            OnPingDocument()?.Modified();
+            // warnings can be different
+            ExpireSolution(true);
+        }
+
+        static bool TryParseVertexCount(string text, out int count)
+        {
+            return int.TryParse(text, out count) && count > 0;
+        }
+
+        void VertexCountTextChanged(GH_MenuTextBox sender, string text)
+        {
+            bool valid = text.Length == 0 || TryParseVertexCount(text, out _);
+            sender.TextBoxItem.ForeColor = valid ? System.Drawing.SystemColors.WindowText : System.Drawing.Color.Red;
+        }
+
+        void VertexCountKeyDown(GH_MenuTextBox sender, System.Windows.Forms.KeyEventArgs e)
+        {
+            switch (e.KeyCode)
+            {
+                case System.Windows.Forms.Keys.Enter:
+                    e.Handled = true;
+                    // nothing is the same as automatic
+                    int count = 0;
+                    if (sender.Text.Length > 0 && !TryParseVertexCount(sender.Text, out count))
+                        break;
+                    sender.CloseEntireMenuStructure();
+                    SetVertexCount(count);
+                    break;
+                case System.Windows.Forms.Keys.Escape:
+                    sender.CloseEntireMenuStructure();
+                    break;
+            }
         }
 
         void Menu_SingleDoubleValueTextChanged(GH_MenuTextBox sender, string text)
@@ -847,6 +993,7 @@ namespace ghgl
             string savedTE = _model.TessellationEvalualtionCode;
             string savedFS = _model.FragmentShaderCode;
             string savedXfrmFeedbackVertex = _model.TransformFeedbackShaderCode;
+            string savedSlang = _model.SlangCode;
 
             _activeEditor = new GLSLEditorDialog(_model, false, NickName);
 
@@ -872,10 +1019,12 @@ namespace ghgl
                     _model.TessellationControlCode = savedTC;
                     _model.TessellationEvalualtionCode = savedTE;
                     _model.TransformFeedbackShaderCode = savedXfrmFeedbackVertex;
+                    _model.SlangCode = savedSlang;
                 }
                 _model.Modified = false;
                 //recompile shader if necessary
-                if (_model.ProgramId == 0)
+                bool changed = _model.Language == ShaderLanguage.Slang ? _model.SlangCode != savedSlang : _model.ProgramId == 0;
+                if (changed)
                     ExpireSolution(true);
             };
             _activeEditor.Owner = parent;
@@ -913,26 +1062,38 @@ namespace ghgl
             if (_activeShaderComponents.Count < 1)
                 return;
 
-            if (!OpenGL.Initialized)
-                OpenGL.Initialize();
-            if (!OpenGL.IsAvailable)
-                return;
-
-            UpdateContext(args);
-
+            var technology = args.Display.Technology;
+            SlangShader.SetDrawnTechnology(technology);
+            SlangBuiltIn.FrameTimes.BeginFrame(args.Display);
             SortComponents();
-            using (IDisposable lifetimeObject = PerFrameCache.BeginFrame(args.Display, _activeShaderComponents))
+
+            // Do not touch OpenGL unless there is something that needs it
+            var glslComponents = _activeShaderComponents.FindAll(c => c._model.Language == ShaderLanguage.Glsl);
+            bool drawGlsl = glslComponents.Count > 0 && technology == DisplayTechnology.OpenGL;
+            if (drawGlsl)
+            {
+                if (!OpenGL.Initialized)
+                    OpenGL.Initialize();
+                drawGlsl = OpenGL.IsAvailable;
+            }
+            if (drawGlsl)
+                UpdateContext(args);
+
+            using (IDisposable lifetimeObject = drawGlsl ? PerFrameCache.BeginFrame(args.Display, glslComponents) : null)
             {
                 foreach (var component in _activeShaderComponents)
                 {
                     if (component.Hidden)
+                        continue;
+                    if (!drawGlsl && component._model.Language == ShaderLanguage.Glsl)
                         continue;
 
                     if (!GLSLEditorDialog.EditorsOpen && !AnimationTimerEnabled)
                     {
                         string dataType;
                         int arrayLength;
-                        if (component._model.TryGetUniformType("_time", out dataType, out arrayLength) ||
+                        if ((component._model.Language == ShaderLanguage.Slang && component._model.Slang.IsAnimated) ||
+                            component._model.TryGetUniformType("_time", out dataType, out arrayLength) ||
                             component._model.TryGetUniformType("_date", out dataType, out arrayLength) ||
                             component._model.TryGetUniformType("_mousePosition", out dataType, out arrayLength) ||
                             component._model.TryGetUniformType("_mouseDownPosition", out dataType, out arrayLength) ||
@@ -943,8 +1104,36 @@ namespace ghgl
                     component._model.Draw(args.Display, component);
                 }
             }
-            GLRecycleBin.Recycle();
+            if (drawGlsl)
+                GLRecycleBin.Recycle();
             _activeShaderComponents.Clear();
+        }
+
+        // Inputs of any type can be drawn by a shader
+        public override bool IsPreviewCapable => true;
+
+        /// <summary>
+        /// Grasshopper does not draw any previews when every clipping box is empty, and the default
+        /// one does not include inputs. Without this nothing is drawn when the preview of the
+        /// component that makes the geometry is turned off.
+        /// </summary>
+        public override BoundingBox ClippingBox
+        {
+            get
+            {
+                var box = base.ClippingBox;
+                foreach (var param in Params.Input)
+                {
+                    foreach (var goo in param.VolatileData.AllData(true))
+                    {
+                        if (goo is IGH_GeometricGoo geometry)
+                            box.Union(geometry.Boundingbox);
+                    }
+                }
+                // Shaders can also make their own geometry. The location of that is not known, but
+                // the box has to be valid for it to be drawn.
+                return box.IsValid ? box : new BoundingBox(Point3d.Origin, Point3d.Origin);
+            }
         }
 
         public override void DrawViewportWires(IGH_PreviewArgs args)

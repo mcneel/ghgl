@@ -12,6 +12,8 @@ namespace ghgl
         TessellationControl = 3,
         TessellationEval = 4,
         Fragment = 5,
+        /// <summary>All of the functions in one source. See ShaderLanguage.Slang</summary>
+        Slang = 6,
     }
 
     /// <summary>

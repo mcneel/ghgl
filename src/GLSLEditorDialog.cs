@@ -56,7 +56,10 @@ namespace ghgl
             {
                 var model = DataContext as GLSLViewModel;
                 var editor = new ShaderEditorControl(type, model);
-                editor.RegisterCompletionsLegacyProviderAsync(GhglCompletionProvider.GetCompletion, GhglCompletionProvider.Triggers);
+                if (type == ShaderType.Slang)
+                    editor.RegisterCompletionsLegacyProviderAsync(GhglCompletionProvider.GetSlangCompletion, GhglCompletionProvider.Triggers);
+                else
+                    editor.RegisterCompletionsLegacyProviderAsync(GhglCompletionProvider.GetCompletion, GhglCompletionProvider.Triggers);
                 sc.Control = editor;
                 sc.Control.ShaderCompiled += OnShadersCompiled;
             }
@@ -110,7 +113,8 @@ namespace ghgl
         {
             _dlgOpenCount++;
             _tabarea = new TabControl();
-            _shaderControls = new EditorPage[(int)ShaderType.Fragment + 1];
+            bool isSlang = model.Language == ShaderLanguage.Slang;
+            _shaderControls = new EditorPage[(int)ShaderType.Slang + 1];
             var checkCommand = new CheckCommand[_shaderControls.Length];
             for (int i = 0; i < _shaderControls.Length; i++)
             {
@@ -131,17 +135,21 @@ namespace ghgl
 
 
             DataContext = model;
-            Title = $"GLSL Shader - {componentName}";
+            Title = isSlang ? $"Slang Shader - {componentName}" : $"GLSL Shader - {componentName}";
 
             var uniformBuiltinMenu = new ButtonMenuItem { Text = "Insert Built-In Uniform" };
-            foreach(var bi in BuiltIn.GetUniformBuiltIns())
+            if (isSlang)
+                AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.Uniforms, bi => $"uniform {bi.Declaration};");
+            else foreach(var bi in BuiltIn.GetUniformBuiltIns())
             {
                 var menuitem = uniformBuiltinMenu.Items.Add(new SimpleCommand(bi.Name, ()=>InsertBuiltIn(bi, true)));
                 menuitem.ToolTip = $"({bi.DataType}) {bi.Description}";
             }
 
             var attributeBuiltinMenu = new ButtonMenuItem { Text = "Insert Built-In Attribute" };
-            foreach(var bi in BuiltIn.GetAttributeBuiltIns())
+            if (isSlang) // these are parameters of the vertex function
+                AddSlangBuiltIns(attributeBuiltinMenu, SlangBuiltIn.VertexInputs, bi => bi.Declaration);
+            else foreach(var bi in BuiltIn.GetAttributeBuiltIns())
             {
                 var menuitem = attributeBuiltinMenu.Items.Add(new SimpleCommand(bi.Name, () => InsertBuiltIn(bi, false)));
                 menuitem.ToolTip = $"({bi.DataType}) {bi.Description}";
@@ -194,6 +202,15 @@ namespace ghgl
                     }
                 }
             };
+            if (isSlang)
+            {
+                // glslify is only for GLSL, and there is only one tab
+                var edit = (ButtonMenuItem)Menu.Items[1];
+                edit.Items.Clear();
+                edit.Items.Add(uniformBuiltinMenu);
+                edit.Items.Add(attributeBuiltinMenu);
+                Menu.Items.RemoveAt(2);
+            }
             Resizable = true;
             Size = new Eto.Drawing.Size(600, 600);
 
@@ -211,14 +228,19 @@ namespace ghgl
             };
 
             // Just show the common shaders by default
-            ShowTab(ShaderType.Vertex);
-            if (includeTessellationShaders)
+            if (isSlang)
+                ShowTab(ShaderType.Slang);
+            else
             {
-                ShowTab(ShaderType.TessellationControl);
-                ShowTab(ShaderType.TessellationEval);
+                ShowTab(ShaderType.Vertex);
+                if (includeTessellationShaders)
+                {
+                    ShowTab(ShaderType.TessellationControl);
+                    ShowTab(ShaderType.TessellationEval);
+                }
+                ShowTab(ShaderType.Geometry);
+                ShowTab(ShaderType.Fragment);
             }
-            ShowTab(ShaderType.Geometry);
-            ShowTab(ShaderType.Fragment);
             //ShowTab(ShaderType.TransformFeedbackVertex);
             _tabarea.SelectedIndex = 0;
 
@@ -270,7 +292,10 @@ namespace ghgl
         {
             var model = DataContext as GLSLViewModel;
             var saveDlg = new SaveFileDialog();
-            saveDlg.Filters.Add(new FileFilter("Text file", new string[] { "txt" }));
+            if (model.Language == ShaderLanguage.Slang)
+                saveDlg.Filters.Add(new FileFilter("Slang file", new string[] { "slang" }));
+            else
+                saveDlg.Filters.Add(new FileFilter("Text file", new string[] { "txt" }));
             if( saveDlg.ShowDialog(this) == DialogResult.Ok )
             {
                 model.SaveAs(saveDlg.FileName);
@@ -296,6 +321,16 @@ namespace ghgl
         ShaderEditorControl ActiveEditorControl()
         {
             return _tabarea.SelectedPage.Content as ShaderEditorControl;
+        }
+
+        void AddSlangBuiltIns(ButtonMenuItem menu, System.Collections.Generic.IEnumerable<SlangBuiltIn> builtIns, Func<SlangBuiltIn, string> getText)
+        {
+            foreach (var builtIn in builtIns)
+            {
+                string text = getText(builtIn);
+                var menuitem = menu.Items.Add(new SimpleCommand(builtIn.Name, () => ActiveEditorControl()?.InsertText(text)));
+                menuitem.ToolTip = $"({builtIn.Declaration}) {builtIn.Description}";
+            }
         }
 
         async void InsertBuiltIn(BuiltIn b, bool asUniform)

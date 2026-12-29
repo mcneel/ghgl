@@ -5,7 +5,7 @@ namespace ghgl
     [Guid("E61CC873-5643-4154-B97F-3A743BE90AE8")]
     public class GLShaderComponent : GLShaderComponentBase
     {
-        public GLShaderComponent() : base("GL Shader", "GL Shader", "OpenGL Drawing with a shader")
+        public GLShaderComponent() : base("GL Shader", "GL Shader", "Draw with a Slang shader")
         {
             _model.VertexShaderCode =
       @"#version 330
@@ -31,6 +31,31 @@ void main() {
   fragment_color = vertex_color;
 }
 ";
+            _model.SlangCode =
+      @"uniform float4x4 _worldToClip;
+
+struct VertexOutput
+{
+  float4 position : SV_Position;
+  float4 color;
+};
+
+[shader(""vertex"")]
+VertexOutput vertexMain(float3 vertex, float4 vcolor)
+{
+  VertexOutput o;
+  o.position = mul(_worldToClip, float4(vertex, 1));
+  o.color = vcolor;
+  return o;
+}
+
+[shader(""fragment"")]
+float4 fragmentMain(VertexOutput i) : SV_Target
+{
+  return i.color;
+}
+";
+            _model.Language = ShaderLanguage.Slang;
         }
 
         protected override System.Drawing.Bitmap Icon
