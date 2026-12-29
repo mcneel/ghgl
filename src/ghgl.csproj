@@ -5,6 +5,12 @@
     <RhinoPluginType>gha</RhinoPluginType>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <UseWindowsForms>True</UseWindowsForms>
+    <!-- Rhino for Mac has its own Windows Forms, so the same .gha is used there and can be built there -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+  <PropertyGroup>
+    <RhinoRefDir Condition="'$(RhinoRefDir)' == '' And $([MSBuild]::IsOSPlatform(osx))">$(MSBuildThisFileDirectory)..\..\..\mcneelv9\rhino\src4\bin\DebugMacRhino</RhinoRefDir>
+    <RhinoRefDir Condition="'$(RhinoRefDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\mcneelv9\rhino\src4\bin\Debug\netcore\ref</RhinoRefDir>
   </PropertyGroup>
   <PropertyGroup Condition="$(Configuration) == 'Release'">
     <OutputPath>..\dist\</OutputPath>
@@ -25,10 +31,23 @@
     <PackageReference Include="System.Text.Json" Version="9.0.0" ExcludeAssets="runtime" />
     <PackageReference Include="Grasshopper" Version="9.0.26084.12305-wip" ExcludeAssets="runtime" />
     <PackageReference Include="RhinoCommon" Version="9.0.26084.12305-wip" ExcludeAssets="all" GeneratePathProperty="true" />
-    <Reference Include="$(PkgRhinoCommon)\lib\net8.0\RhinoCommon.dll" Private="false" />
+    <Reference Include="$(RhinoRefDir)\RhinoCommon.dll" Private="false" />
     <Reference Include="$(PkgRhinoCommon)\lib\net8.0\Rhino.UI.dll" Private="false" />
     <Reference Include="$(PkgRhinoCommon)\lib\net8.0\Eto.dll" Private="false" />
     <Reference Include="References\Ed.Core.dll" Private="false" />
     <Reference Include="References\Ed.Eto.dll" Private="false" />
   </ItemGroup>
+  <!--
+    Rhino.Display.ShaderProgram is new in Rhino 9.4 and there is no RhinoCommon package with it yet.
+    Until there is, build with the assemblies from a Debug build of Rhino in a folder next to this
+    repository. For another location use
+      dotnet build -p:RhinoRefDir=<rhino>\src4\bin\Debug\netcore\ref
+    or on Mac
+      dotnet build -p:RhinoRefDir=<rhino>/src4/bin/DebugMacRhino
+    When there is a package, update its version above, reference RhinoCommon.dll from it the same way
+    as Rhino.UI.dll, and remove RhinoRefDir and this target.
+  -->
+  <Target Name="FindRhinoReferences" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('$(RhinoRefDir)\RhinoCommon.dll')">
+    <Error Text="RhinoCommon.dll was not found in '$(RhinoRefDir)'. See the comment in ghgl.csproj." />
+  </Target>
 </Project>

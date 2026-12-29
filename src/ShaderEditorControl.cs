@@ -13,7 +13,8 @@ namespace ghgl
 
         public ShaderEditorControl(ShaderType type, GLSLViewModel model)
         {
-            _ = SetLanguageAsync("glsl");
+            // The editor does not have a language for Slang. Its syntax is close to C++
+            _ = SetLanguageAsync(type == ShaderType.Slang ? "cpp" : "glsl");
             _ = SetMinimapAsync(true);
             _shaderType = type;
             _model = model;
@@ -31,7 +32,8 @@ namespace ghgl
             if (_updateInTimer)
             {
                 _updateInTimer = false;
-                GLBuiltInShader.ActivateGL();
+                if (_shaderType != ShaderType.Slang)
+                    GLBuiltInShader.ActivateGL();
                 _model.CompileProgram();
                 GLShaderComponentBase.AnimationTimerEnabled = true;
                 ShaderCompiled?.Invoke(this, new EventArgs());
@@ -55,6 +57,7 @@ namespace ghgl
                     case ShaderType.TessellationEval: return "Tessellation Eval";
                     case ShaderType.Fragment: return "Fragment";
                     case ShaderType.TransformFeedbackVertex: return "Transform Feedback Vertex";
+                    case ShaderType.Slang: return "Slang";
                 }
                 return "";
             }
@@ -66,7 +69,8 @@ namespace ghgl
 
             _model.SetCode(_shaderType, text);
 
-            if(_model.GetShader(_shaderType).ShaderId==0)
+            bool needsCompile = _shaderType == ShaderType.Slang ? _model.Slang.NeedsCompile : _model.GetShader(_shaderType).ShaderId == 0;
+            if (needsCompile)
             {
                 _updateInTimer = true;
             }
@@ -75,7 +79,7 @@ namespace ghgl
         async Task MarkErrors()
         {
             // NOTE:
-            // disabled this since compiled errors currently do not have line numbers
+            // disabled this for GLSL since compiled errors currently do not have line numbers
             // and there is not point sending diags to editor control without position.
 
             var diags = new System.Collections.Generic.List<(string message, Ed.Core.Models.DiagnosticSeverity severity, int startLine, int startCharacter, int endLine, int endCharacter)>();
@@ -89,6 +93,18 @@ namespace ghgl
                 }
             }
             */
+
+            if (_shaderType == ShaderType.Slang)
+            {
+                foreach (var diagnostic in _model.Slang.Diagnostics)
+                {
+                    if (diagnostic.Line < 1)
+                        continue;
+                    // mark the rest of the line. The editor limits this to the end of it
+                    var severity = diagnostic.IsError ? Ed.Core.Models.DiagnosticSeverity.Error : Ed.Core.Models.DiagnosticSeverity.Warning;
+                    diags.Add((diagnostic.Message, severity, diagnostic.Line, Math.Max(1, diagnostic.Column), diagnostic.Line, 1000));
+                }
+            }
 
             await SetDiagnosticsAsync(diags);
         }

@@ -1,11 +1,11 @@
 {
   "profiles": {
-    "Rhino 8 WIP": {
+    "Rhino 9 Debug": {
       "commandName": "Executable",
-      "executablePath": "C:\\Program Files\\Rhino 8\\System\\Rhino.exe",
+      "executablePath": "$(MSBuildProjectDirectory)\\..\\..\\..\\mcneelv9\\rhino\\src4\\bin\\Debug\\Rhino.exe",
       "commandLineArgs": "/netcore",
       "environmentVariables": {
-        "GRASSHOPPER_PLUGINS": "$(MSBuildProjectDirectory)\\bin\\Debug\\net48\\ghgl.gha"
+        "GRASSHOPPER_PLUGINS": "$(MSBuildProjectDirectory)\\bin\\Debug\\net8.0-windows\\ghgl.gha"
       }
     }
   }

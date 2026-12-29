@@ -25,6 +25,7 @@ namespace ghgl
         double _glLineWidth = DefaultLineWidth;
         double _glPointSize = DefaultPointSize;
         uint _drawMode;
+        int _vertexCount;
         readonly DateTime _startTime = DateTime.Now;
         bool _depthTestingEnabled = true;
         bool _depthWritingEnabled = true;
@@ -35,6 +36,39 @@ namespace ghgl
             {
                 _shaders[i] = new Shader((ShaderType)i, this);
                 _shaders[i].PropertyChanged += OnShaderChanged;
+            }
+        }
+
+        ShaderLanguage _language = ShaderLanguage.Glsl;
+        /// <summary>
+        /// Decides if the GLSL shaders or the Slang shader is used. The other one is kept.
+        /// </summary>
+        public ShaderLanguage Language
+        {
+            get { return _language; }
+            set
+            {
+                if (_language != value)
+                {
+                    _language = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        public SlangShader Slang { get; } = new SlangShader();
+
+        public string SlangCode
+        {
+            get => Slang.Code;
+            set
+            {
+                if (!string.Equals(Slang.Code, value, StringComparison.Ordinal))
+                {
+                    Slang.Code = value;
+                    Modified = true;
+                    OnPropertyChanged();
+                }
             }
         }
 
@@ -114,6 +148,8 @@ namespace ghgl
                     return TessellationEvalualtionCode;
                 case ShaderType.Fragment:
                     return FragmentShaderCode;
+                case ShaderType.Slang:
+                    return SlangCode;
             }
             return "";
         }
@@ -139,6 +175,9 @@ namespace ghgl
                     break;
                 case ShaderType.Fragment:
                     FragmentShaderCode = code;
+                    break;
+                case ShaderType.Slang:
+                    SlangCode = code;
                     break;
             }
         }
@@ -200,6 +239,23 @@ namespace ghgl
             }
         }
 
+        /// <summary>
+        /// Number of vertices that a Slang shader draws when there is no input for it. 0 means
+        /// it is decided by the data for the vertex inputs.
+        /// </summary>
+        public int VertexCount
+        {
+            get { return _vertexCount; }
+            set
+            {
+                if (_vertexCount != value && value >= 0)
+                {
+                    _vertexCount = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
         public bool DepthTestingEnabled
         {
             get { return _depthTestingEnabled; }
@@ -242,6 +298,8 @@ namespace ghgl
         List<CompileError> _compileErrors = new List<CompileError>();
         public CompileError[] AllCompileErrors()
         {
+            if (Language == ShaderLanguage.Slang)
+                return Slang.CompileErrors();
             List<CompileError> errors = new List<CompileError>(_compileErrors);
             foreach (var shader in _shaders)
                 errors.AddRange(shader.CompileErrors);
@@ -250,6 +308,8 @@ namespace ghgl
 
         public bool CompileProgram()
         {
+            if (Language == ShaderLanguage.Slang)
+                return Slang.Compile();
             if (ProgramId != 0)
                 return true;
             if (_compileFailed)
@@ -317,6 +377,10 @@ namespace ghgl
             writer.SetDouble("glPointSize", glPointSize);
             writer.SetInt32("DrawMode", (int)DrawMode);
 
+            writer.SetInt32("ShaderLanguage", (int)Language);
+            writer.SetString("SlangShader", SlangCode);
+            writer.SetInt32("VertexCount", VertexCount);
+
             writer.SetBoolean("DepthTestingEnabled", DepthTestingEnabled);
             writer.SetBoolean("DepthWritingEnabled", DepthWritingEnabled);
             return true;
@@ -340,6 +404,14 @@ namespace ghgl
             if (reader.TryGetInt32("DrawMode", ref i))
                 DrawMode = (uint)i;
 
+            // Definitions saved before Slang was supported do not have these
+            i = 0;
+            Language = reader.TryGetInt32("ShaderLanguage", ref i) ? (ShaderLanguage)i : ShaderLanguage.Glsl;
+            if (reader.TryGetString("SlangShader", ref s))
+                SlangCode = s;
+            i = 0;
+            VertexCount = reader.TryGetInt32("VertexCount", ref i) ? i : 0;
+
             bool b = true;
             if (reader.TryGetBoolean("DepthTestingEnabled", ref b))
                 DepthTestingEnabled = b;
@@ -359,6 +431,8 @@ namespace ghgl
         {
             dataType = "";
             arrayLength = 0;
+            if (Language == ShaderLanguage.Slang)
+                return false; // the GLSL shaders are not used
             foreach (var shader in _shaders)
             {
                 var uniforms = shader.GetUniforms();
@@ -1493,6 +1567,12 @@ namespace ghgl
 
         public void Draw(Rhino.Display.DisplayPipeline display, GLShaderComponentBase component)
         {
+            if (Language == ShaderLanguage.Slang)
+            {
+                Slang.Draw(display, DrawMode, (float)glPointSize, (float)glLineWidth, DepthTestingEnabled, DepthWritingEnabled);
+                return;
+            }
+
             uint programId = ProgramId;
             if (programId == 0)
                 return;
@@ -1574,6 +1654,11 @@ namespace ghgl
 
         public void SaveAs(string filename)
         {
+            if (Language == ShaderLanguage.Slang)
+            {
+                System.IO.File.WriteAllText(filename, SlangCode);
+                return;
+            }
             var text = new System.Text.StringBuilder();
             if( !string.IsNullOrWhiteSpace(TransformFeedbackShaderCode))
             {

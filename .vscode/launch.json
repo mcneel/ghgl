@@ -2,26 +2,40 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Rhino 8 WIP",
+            // Debug build of Rhino from a mcneelv9/rhino folder next to the one this repository is in
+            "name": "Rhino 9 Debug",
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "build",
             "osx": {
-                "program": "/Applications/RhinoWIP.app/Contents/MacOS/Rhinoceros",
+                "program": "${input:derivedDataRoot}/Build/Products/Debug/Rhinoceros.app/Contents/MacOS/Rhinoceros"
             },
             "windows": {
-                "program": "C:\\Program Files\\Rhino 8 WIP\\System\\Rhino.exe",
+                "program": "${workspaceFolder}/../../mcneelv9/rhino/src4/bin/Debug/Rhino.exe",
+                "targetArchitecture": "x86_64",
                 "args": [
                     "/netcore"
                 ]
             },
             "env": {
-                "GRASSHOPPER_PLUGINS": "${workspaceFolder}/src/bin/Debug/net48/ghgl.gha"
+                "GRASSHOPPER_PLUGINS": "${workspaceFolder}/src/bin/Debug/net8.0-windows/ghgl.gha"
             },
             "stopAtEntry": false,
             "console": "internalConsole"
         }
-        
     ],
-    "compounds": []
+    "compounds": [],
+    "inputs": [
+        {
+            // Only used on Mac. Needs the "Tasks Shell Input" extension, the same as in the Rhino repository
+            "id": "derivedDataRoot",
+            "type": "command",
+            "command": "shellCommand.execute",
+            "args": {
+                "command": "${workspaceFolder}/../../mcneelv9/rhino/build/mac/getderiveddata/getderiveddata.sh",
+                "cwd": "${workspaceFolder}/../../mcneelv9/rhino",
+                "useFirstResult": "true"
+            }
+        }
+    ]
 }

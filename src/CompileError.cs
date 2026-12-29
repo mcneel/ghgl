@@ -35,6 +35,14 @@ namespace ghgl
             Shader = parent;
         }
 
+        /// <param name="message"></param>
+        /// <param name="lineNumber">starts at 1. 0 if the error is not about a specific line</param>
+        public CompileError(string message, int lineNumber)
+        {
+            LineNumber = lineNumber > 0 ? lineNumber : -1;
+            _message = message.Trim();
+        }
+
         public int LineNumber { get; }
 
         public Shader Shader { get; }

@@ -8,6 +8,8 @@ namespace ghgl.CodeEditor
     {
         static string[] _keywords = null;
         static string[] _builtins = null;
+        static string[] _slangKeywords = null;
+        static string[] _slangBuiltins = null;
 
         private static string WordAtPosition(string txt, int pos)
         {
@@ -36,7 +38,6 @@ namespace ghgl.CodeEditor
         public static Task<string[]> GetCompletion(string code, int position, char ch)
         {
            string word = WordAtPosition(code, position);
-           List<string> items = new List<string>();
            if (_keywords == null)
            {
                string kw0 = "attribute layout uniform float int bool vec2 vec3 vec4 " +
@@ -53,9 +54,34 @@ namespace ghgl.CodeEditor
                    _builtins[i] = bis[i].Name;
                Array.Sort(_builtins);
            }
-           string[] list = _keywords;
-           if (word.StartsWith("_"))
-               list = _builtins;
+           return Task.FromResult(FindMatches(word, word.StartsWith("_") ? _builtins : _keywords));
+        }
+
+        public static Task<string[]> GetSlangCompletion(string code, int position, char ch)
+        {
+           string word = WordAtPosition(code, position);
+           if (_slangKeywords == null)
+           {
+               string keywords = "uniform struct float float2 float3 float4 float3x3 float4x4 int int2 int3 int4 " +
+                   "uint uint2 uint3 uint4 bool Texture2D SamplerState StructuredBuffer SV_Position SV_Target " +
+                   "SV_VertexID SV_InstanceID SV_IsFrontFace mul normalize dot cross lerp saturate frac " +
+                   "if else for return void nointerpolation discard const static";
+               _slangKeywords = keywords.Split(' ');
+               Array.Sort(_slangKeywords);
+               var names = new List<string>();
+               foreach (var builtin in SlangBuiltIn.Uniforms)
+                   names.Add(builtin.Name);
+               foreach (var builtin in SlangBuiltIn.VertexInputs)
+                   names.Add(builtin.Name);
+               names.Sort();
+               _slangBuiltins = names.ToArray();
+           }
+           return Task.FromResult(FindMatches(word, word.StartsWith("_") ? _slangBuiltins : _slangKeywords));
+        }
+
+        static string[] FindMatches(string word, string[] list)
+        {
+           List<string> items = new List<string>();
            foreach (var kw in list)
            {
                int startIndex = 0;
@@ -72,7 +98,7 @@ namespace ghgl.CodeEditor
                if (add)
                    items.Add(kw);
            }
-          return Task.FromResult(items.ToArray());
+          return items.ToArray();
         }
     }
 }
