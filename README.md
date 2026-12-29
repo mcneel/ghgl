@@ -34,8 +34,21 @@ Rhino supports, including Metal on Mac. The source has one `[shader("vertex")]` 
   `uniform int _instanceCount` to also use the number in the shader
 - Texture coordinate (0,0) is the lower left of an image. In GLSL shaders it is the upper left
 
-Slang samples are in `samples/slang`. They are copies of definitions in `samples`, `docs` and `src/tests`.
-Most also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
+Slang samples are in `samples/slang`. These were made for Slang and are good ones to start with:
+
+- `raymarch_blobs` - blobs that melt together, drawn without a mesh. Writes `SV_Depth` so other geometry can go through them
+- `grass` - a field that moves in the wind and bends away from the mouse, made from a list of points
+- `zebra` - reflected stripes that show how smooth a surface is
+- `attractor` - points that flow along a Lorenz, Aizawa or Halvorsen attractor
+- `dissolve` - noise makes holes with glowing edges
+- `hologram` - moving lines, bright edges and glitches
+- `flow_lines` - lines traced through a field of points that can be dragged, with pulses that move along them
+- `section_cut` - cuts a mesh with a plane, with a glowing edge and a different color inside
+- `facade` - panels on a curved wall that close in the sun and open near a point
+- `ocean` - waves with foam that reflect the sky, drawn without a mesh
+
+The rest are copies of definitions in `samples`, `docs` and `src/tests`.
+Most of them also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
 how to replace a geometry shader: `billboard_02`, `edgedraw`, `point_at`, `rectangles`, `sprite`, `symbols` and
 `ticks`.
 
