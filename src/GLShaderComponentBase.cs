@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using GH_IO.Serialization;
 using Grasshopper.GUI;
 using Grasshopper.GUI.Canvas;
@@ -203,6 +204,31 @@ namespace ghgl
             SolveInstanceHelper(DA, 0);
         }
 
+        // Suggests using Slang. This is only a warning when the component is not drawn
+        void AddGlslMessage(bool isDrawn, DisplayTechnology technology)
+        {
+            string message = isDrawn ?
+                "This component uses GLSL, which is only drawn when Rhino uses OpenGL. " :
+                $"This component is not drawn, because it uses GLSL and Rhino is using {technology} instead of OpenGL. ";
+            message += UnsupportedStages().Count == 0 ?
+                "Right click on it and use Convert to Slang to draw it with every display technology" :
+                "It has a kind of shader that Slang shaders can not have, so it needs to be rewritten to work with other display technologies. The README has an example";
+            AddRuntimeMessage(isDrawn ? GH_RuntimeMessageLevel.Remark : GH_RuntimeMessageLevel.Warning, message);
+        }
+
+        // Reasons that the GLSL code can not be converted to Slang
+        List<string> UnsupportedStages()
+        {
+            var rc = new List<string>();
+            if (!string.IsNullOrWhiteSpace(_model.GeometryShaderCode))
+                rc.Add("Slang shaders can not have a geometry shader, because Metal does not have them. The README shows how to draw the same thing with a StructuredBuffer");
+            if (!string.IsNullOrWhiteSpace(_model.TessellationControlCode) || !string.IsNullOrWhiteSpace(_model.TessellationEvalualtionCode))
+                rc.Add("Slang shaders can not have a tessellation shader");
+            if (!string.IsNullOrWhiteSpace(_model.TransformFeedbackShaderCode))
+                rc.Add("Slang shaders can not have a transform feedback shader");
+            return rc;
+        }
+
         protected void SolveInstanceHelper(IGH_DataAccess data, int startIndex)
         {
             if (Rhino.RhinoApp.ExeVersion == 6)
@@ -223,12 +249,11 @@ namespace ghgl
             }
 
             var technology = SlangShader.ViewportTechnology;
-            if (technology != DisplayTechnology.None && technology != DisplayTechnology.OpenGL)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
-                    $"GLSL shaders are only drawn when Rhino uses OpenGL. It is currently using {technology}. Slang shaders work with either");
+            bool isDrawn = technology == DisplayTechnology.None || technology == DisplayTechnology.OpenGL;
+            if (data.Iteration == 0)
+                AddGlslMessage(isDrawn, technology);
+            if (!isDrawn)
                 return;
-            }
 
             if (!ActivateGlContext())
                 return;
@@ -594,11 +619,12 @@ namespace ghgl
                     foreach (var err in _model.AllCompileErrors())
                         AddRuntimeMessage(GH_RuntimeMessageLevel.Error, err.ToString());
                 }
-                foreach (var output in Params.Output)
-                {
-                    if (output.Recipients.Count > 0)
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"The {output.Name} output is not available with Slang shaders");
-                }
+            }
+
+            if (Params.Output.Count > 1)
+            {
+                data.SetData(0, FrameTextures.OutputId(InstanceGuid, true));
+                data.SetData(1, FrameTextures.OutputId(InstanceGuid, false));
             }
 
             var inputs = new Dictionary<string, List<IGH_Goo>>();
@@ -783,6 +809,78 @@ namespace ghgl
             parent.DropDown.Items.Add(tsi_sub);
         }
 
+        void ConvertToSlangCommand()
+        {
+            const string title = "Convert to Slang";
+            // New components, and definitions from before Slang was supported, have the default code
+            var unchanged = (GLShaderComponentBase)Activator.CreateInstance(GetType());
+            if (!string.IsNullOrWhiteSpace(_model.SlangCode) && _model.SlangCode != unchanged._model.SlangCode)
+            {
+                var answer = Rhino.UI.Dialogs.ShowMessage("This component already has Slang code. Replace it with a conversion of the GLSL code?",
+                    title, Rhino.UI.ShowMessageButton.YesNo, Rhino.UI.ShowMessageIcon.Question);
+                if (answer != Rhino.UI.ShowMessageResult.Yes)
+                    return;
+            }
+
+            var result = ConvertToSlang();
+            if (result.Errors.Count > 0)
+            {
+                Rhino.UI.Dialogs.ShowMessage("This component can not be converted.\n\n" + string.Join("\n", result.Errors),
+                    title, Rhino.UI.ShowMessageButton.OK, Rhino.UI.ShowMessageIcon.Warning);
+            }
+            else if (result.Warnings.Count > 0)
+            {
+                Rhino.UI.Dialogs.ShowMessage("The component was converted. Some things need to be looked at.\n\n" + string.Join("\n", result.Warnings),
+                    title, Rhino.UI.ShowMessageButton.OK, Rhino.UI.ShowMessageIcon.Information);
+            }
+        }
+
+        /// <summary>
+        /// Translate the GLSL code and start using the result. Nothing is changed when there are errors.
+        /// </summary>
+        internal GlslToSlang.Result ConvertToSlang()
+        {
+            var result = new GlslToSlang.Result();
+            result.Errors.AddRange(UnsupportedStages());
+            if (result.Errors.Count > 0)
+                return result;
+
+            string vertexCode = ExpandGlslify(_model.VertexShaderCode, result);
+            string fragmentCode = ExpandGlslify(_model.FragmentShaderCode, result);
+            if (result.Errors.Count > 0)
+                return result;
+
+            bool hasInput(string name) => SlangBuiltIn.FindUniform(name) != null ||
+                Params.Input.Exists(p => p.NickName == name && p.VolatileDataCount > 0);
+            result = GlslToSlang.Convert(vertexCode, fragmentCode, hasInput);
+            if (result.Errors.Count > 0)
+                return result;
+
+            // The C and D outputs can only be used by components with the same language
+            var connected = Params.Input.SelectMany(p => p.Sources).Concat(Params.Output.SelectMany(p => p.Recipients));
+            var components = connected.Select(p => p.Attributes?.GetTopLevel?.DocObject).OfType<GLShaderComponentBase>().Distinct();
+            foreach (var component in components.Where(c => c != this && c._model.Language == ShaderLanguage.Glsl))
+                result.Warnings.Add($"'{component.NickName}' is connected to this component and still uses GLSL. It also needs to be converted");
+
+            RecordUndoEvent("Convert to Slang");
+            _model.SlangCode = result.Code;
+            _model.Language = ShaderLanguage.Slang;
+            OnPingDocument()?.Modified();
+            ExpireSolution(true); // shows errors if it does not compile
+            return result;
+        }
+
+        static string ExpandGlslify(string code, GlslToSlang.Result result)
+        {
+            if (code == null || !code.Contains("#pragma glslify:"))
+                return code;
+            string expanded = GlslifyPackage.GlslifyCode(code);
+            // anything else is a message from the server
+            if (expanded.Contains("#pragma glslify:") || !expanded.Contains("main"))
+                result.Errors.Add("This shader uses glslify packages, and the glslify server did not return the code for them");
+            return expanded;
+        }
+
         void AppendModeHelper(System.Windows.Forms.ToolStripMenuItem parent, string name, uint mode)
         {
             var tsi_sub = new System.Windows.Forms.ToolStripMenuItem(name, null, (s, e) => {
@@ -808,6 +906,14 @@ namespace ghgl
             AppendLanguageHelper(tsi, "GLSL (OpenGL only)", ShaderLanguage.Glsl);
             menu.Items.Add(tsi);
             bool isSlang = _model.Language == ShaderLanguage.Slang;
+
+            if (!isSlang)
+            {
+                tsi = new System.Windows.Forms.ToolStripMenuItem("Convert to Slang", null, (sender, e) => ConvertToSlangCommand());
+                tsi.Enabled = _activeEditor == null;
+                tsi.ToolTipText = "Translate the GLSL code of this component, so it can be drawn with every display technology. The GLSL code is kept";
+                menu.Items.Add(tsi);
+            }
 
             tsi = new System.Windows.Forms.ToolStripMenuItem("Sort Order");
             for(int i=1; i<=10; i++)
@@ -1065,6 +1171,16 @@ namespace ghgl
             var technology = args.Display.Technology;
             SlangShader.SetDrawnTechnology(technology);
             SlangBuiltIn.FrameTimes.BeginFrame(args.Display);
+
+            // This finds the frame textures that shaders use, which also decide the order
+            var frameTextures = new HashSet<string>();
+            foreach (var component in _activeShaderComponents)
+            {
+                if (component._model.Language != ShaderLanguage.Slang || component.Hidden)
+                    continue;
+                if (component._model.Slang.Prepare(args.Display, component._model.DrawMode))
+                    frameTextures.UnionWith(component._model.Slang.FrameTextureIds);
+            }
             SortComponents();
 
             // Do not touch OpenGL unless there is something that needs it
@@ -1081,6 +1197,7 @@ namespace ghgl
 
             using (IDisposable lifetimeObject = drawGlsl ? PerFrameCache.BeginFrame(args.Display, glslComponents) : null)
             {
+                FrameTextures.BeginFrame(args.Display, frameTextures);
                 foreach (var component in _activeShaderComponents)
                 {
                     if (component.Hidden)
@@ -1102,6 +1219,10 @@ namespace ghgl
                     }
 
                     component._model.Draw(args.Display, component);
+                    FrameTextures.CaptureOutputs(args.Display, component.InstanceGuid);
+                    // GLSL components can also use the output of a Slang component
+                    if (drawGlsl && component._model.Language == ShaderLanguage.Slang)
+                        PerFrameCache.CaptureOutputs(args.Display, component);
                 }
             }
             if (drawGlsl)
@@ -1159,29 +1280,21 @@ namespace ghgl
 
         static void SortComponents()
         {
-            _activeShaderComponents.Sort((x, y) => {
-                var xUpstream = x.RequiredUpstreamComponents();
-                var yUpstream = y.RequiredUpstreamComponents();
-
-                foreach(var component in xUpstream)
-                {
-                    // if x depends on y, then y must be drawn first
-                    if (component == y)
-                        return 1;
-                }
-                foreach(var component in yUpstream)
-                {
-                    // if y depends on x, then x must be drawn first
-                    if (component == x)
-                        return -1;
-                }
-
-                if (x.PreviewSortOrder < y.PreviewSortOrder)
-                    return -1;
-                if (x.PreviewSortOrder > y.PreviewSortOrder)
-                    return 1;
-                return 0;
-            });
+            var sorted = new List<GLShaderComponentBase>(_activeShaderComponents.Count);
+            var visited = new HashSet<GLShaderComponentBase>();
+            void Add(GLShaderComponentBase component)
+            {
+                if (!visited.Add(component))
+                    return;
+                // everything that a component depends on must be drawn first
+                foreach (var upstream in component.RequiredUpstreamComponents().OrderBy(c => c.PreviewSortOrder))
+                    Add(upstream);
+                sorted.Add(component);
+            }
+            foreach (var component in _activeShaderComponents.OrderBy(c => c.PreviewSortOrder))
+                Add(component);
+            _activeShaderComponents.Clear();
+            _activeShaderComponents.AddRange(sorted);
         }
 
         /// <summary>
@@ -1194,14 +1307,14 @@ namespace ghgl
         {
             var upstream = new HashSet<GLShaderComponentBase>();
 
-            // Just assume that all sampler inputs are the same across iterations.
-            var uniforms = _model.GetUniformsAndAttributes(0);
-            var samplers = uniforms.GetComponentSamplers();
+            // Just assume that all sampler inputs are the same across iterations for GLSL.
+            var samplers = _model.Language == ShaderLanguage.Slang ?
+                _model.Slang.FrameTextureIds :
+                _model.GetUniformsAndAttributes(0).GetComponentSamplers();
             HashSet<Guid> ids = new HashSet<Guid>();
             foreach(var sampler in samplers)
             {
-                string id = sampler.Substring(0, sampler.IndexOf(":"));
-                if (Guid.TryParse(id, out Guid componentId))
+                if (FrameTextures.IsComponentOutput(sampler, out Guid componentId))
                     ids.Add(componentId);
             }
 

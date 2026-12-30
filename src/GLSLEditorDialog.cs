@@ -139,7 +139,7 @@ namespace ghgl
 
             var uniformBuiltinMenu = new ButtonMenuItem { Text = "Insert Built-In Uniform" };
             if (isSlang)
-                AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.Uniforms, bi => $"uniform {bi.Declaration};");
+                AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.Uniforms, bi => $"{bi.UniformDeclaration};");
             else foreach(var bi in BuiltIn.GetUniformBuiltIns())
             {
                 var menuitem = uniformBuiltinMenu.Items.Add(new SimpleCommand(bi.Name, ()=>InsertBuiltIn(bi, true)));

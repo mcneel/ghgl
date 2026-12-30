@@ -91,6 +91,25 @@ namespace ghgl
             _componentSamplers[id] = ptrTexture;
         }
 
+        /// <summary>
+        /// Capture the output of a component that is not drawn with GLSL, if a GLSL component uses it
+        /// </summary>
+        public static void CaptureOutputs(Rhino.Display.DisplayPipeline display, GLShaderComponentBase component)
+        {
+            if (IsColorTextureUsed(component))
+            {
+                IntPtr texture2dPtr = Rhino7NativeMethods.RhTexture2dCreate();
+                if (Rhino7NativeMethods.RhTexture2dCapture(display, texture2dPtr, Rhino7NativeMethods.CaptureFormat.kRGBA))
+                    SaveColorTexture(component, texture2dPtr);
+            }
+            if (IsDepthTextureUsed(component))
+            {
+                IntPtr texture2dPtr = Rhino7NativeMethods.RhTexture2dCreate();
+                if (Rhino7NativeMethods.RhTexture2dCapture(display, texture2dPtr, Rhino7NativeMethods.CaptureFormat.kDEPTH24))
+                    SaveDepthTexture(component, texture2dPtr);
+            }
+        }
+
         public static uint GetTextureId(string name)
         {
             if(_componentSamplers.TryGetValue(name.ToLowerInvariant(), out IntPtr ptrTexture))
