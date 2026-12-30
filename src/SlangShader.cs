@@ -92,6 +92,11 @@ namespace ghgl
             return Diagnostics.Where(d => d.IsError).Select(d => new CompileError(d.Message, d.Line)).ToArray();
         }
 
+        /// <summary>
+        /// Copies of the frame that this shader reads. See FrameTextures
+        /// </summary>
+        public IEnumerable<string> FrameTextureIds => _iterations.Take(_iterationCount).SelectMany(i => i.FrameTextureIds);
+
         public bool IsAnimated => _program != null && _program.Parameters.Any(p => SlangBuiltIn.IsAnimated(p.Name));
 
         /// <summary>Call before the first SetInputs of a solution</summary>
@@ -124,11 +129,15 @@ namespace ghgl
             return item.Problems;
         }
 
-        public void Draw(DisplayPipeline display, uint drawMode, float pointSize, float lineWidth, bool depthTesting, bool depthWriting)
+        /// <summary>
+        /// Get ready to draw. FrameTextureIds is up to date after this.
+        /// </summary>
+        /// <returns>false if there is nothing that can be drawn</returns>
+        public bool Prepare(DisplayPipeline display, uint drawMode)
         {
             // Solutions and the editor compile new code. Doing it here would compile every key press
             if (_program == null)
-                return;
+                return false;
             // This does nothing when it was already compiled for this technology. Errors are only
             // new when it could be compiled for another one.
             bool wasCompiled = _program.IsCompiled;
@@ -136,7 +145,7 @@ namespace ghgl
             {
                 if (wasCompiled)
                     ReportDrawError(_program.Diagnostics.FirstOrDefault(d => d.IsError)?.ToString());
-                return;
+                return false;
             }
 
             if (_iterations.Count > _iterationCount)
@@ -146,10 +155,18 @@ namespace ghgl
                 _iterations.RemoveRange(_iterationCount, _iterations.Count - _iterationCount);
             }
 
+            // The code or draw mode can change without a new solution
+            foreach (var iteration in _iterations)
+                iteration.Update(_program, drawMode);
+            return true;
+        }
+
+        public void Draw(DisplayPipeline display, uint drawMode, float pointSize, float lineWidth, bool depthTesting, bool depthWriting)
+        {
+            if (!Prepare(display, drawMode))
+                return;
             foreach (var iteration in _iterations)
             {
-                // The code or draw mode can change without a new solution
-                iteration.Update(_program, drawMode);
                 string error = iteration.Draw(display, _program, pointSize, lineWidth, depthTesting, depthWriting);
                 if (error != null)
                     ReportDrawError(error);
@@ -198,6 +215,8 @@ namespace ghgl
         readonly int _index;
         readonly List<Item> _items = new List<Item>();
         readonly List<string> _problems = new List<string>();
+        // Names of Texture2D variables, and the copy of the frame that each one reads
+        readonly Dictionary<string, string> _frameTextures = new Dictionary<string, string>();
         Dictionary<string, List<IGH_Goo>> _inputs = new Dictionary<string, List<IGH_Goo>>();
         List<Mesh> _meshes;
         int _vertexCount;
@@ -212,6 +231,8 @@ namespace ghgl
         }
 
         public IReadOnlyList<string> Problems => _problems;
+
+        public IEnumerable<string> FrameTextureIds => _frameTextures.Values;
 
         public void Dispose()
         {
@@ -241,6 +262,7 @@ namespace ghgl
             _program = program;
             _drawMode = drawMode;
             _problems.Clear();
+            _frameTextures.Clear();
 
             int count = _meshes?.Count ?? 1;
             while (_items.Count > count)
@@ -271,6 +293,14 @@ namespace ghgl
                 {
                     if (!HasInput(parameter.Name))
                         SlangBuiltIn.Set(item.Draw, parameter, display);
+                }
+                foreach (var frameTexture in _frameTextures)
+                {
+                    var texture = FrameTextures.Find(frameTexture.Value);
+                    if (texture != null)
+                        item.Draw.SetTexture(frameTexture.Key, texture);
+                    else
+                        item.Draw.RemoveValue(frameTexture.Key); // reads as 0
                 }
                 if (!item.Draw.Draw(display, program, out string error))
                     rc = error;
@@ -474,10 +504,10 @@ namespace ghgl
                 if (builtIn != null)
                 {
                     if (!builtIn.IsDeclaredAs(parameter))
-                        AddProblem($"'{name}' needs to be declared as uniform {builtIn.Declaration}");
+                        AddProblem($"'{name}' needs to be declared as {builtIn.UniformDeclaration}");
+                    else if (parameter.ValueType == ShaderValueType.Texture2D)
+                        _frameTextures[name] = name;
                 }
-                else if (name == "_colorBuffer" || name == "_depthBuffer")
-                    AddProblem($"'{name}' is not available in Slang shaders");
                 else
                     AddProblem($"There is no data for '{name}'");
                 return true;
@@ -568,9 +598,10 @@ namespace ghgl
             bool dispose = false;
             if (goo != null && goo.CastTo(out string path) && !string.IsNullOrWhiteSpace(path))
             {
-                if (path.EndsWith(":color") || path.EndsWith(":depth"))
+                if (FrameTextures.IsComponentOutput(path, out _))
                 {
-                    AddProblem($"'{name}' uses the output of another shader, which is not available in Slang shaders");
+                    item.Textures.Remove(name);
+                    _frameTextures[name] = path;
                     return;
                 }
                 bool isUrl = path.StartsWith("http:/", StringComparison.OrdinalIgnoreCase) ||

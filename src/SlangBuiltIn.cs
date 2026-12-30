@@ -35,10 +35,14 @@ namespace ghgl
         {
             get
             {
-                string rc = $"{ValueType.ToString().ToLowerInvariant()} {Name}";
+                string type = ValueType == ShaderValueType.Texture2D ? "Texture2D" : ValueType.ToString().ToLowerInvariant();
+                string rc = $"{type} {Name}";
                 return ArrayCount > 0 ? $"{rc}[{ArrayCount}]" : rc;
             }
         }
+
+        /// <summary>For example "uniform float _time". Textures are not declared with uniform</summary>
+        public string UniformDeclaration => ValueType == ShaderValueType.Texture2D ? Declaration : $"uniform {Declaration}";
 
         public static IReadOnlyList<SlangBuiltIn> Uniforms => _uniforms;
 
@@ -114,7 +118,9 @@ namespace ghgl
             Register("_parallelViewport", ShaderValueType.Int, "1 if viewport has a parallel projection. 0 if perspective");
             Register("_time", ShaderValueType.Float, "seconds since the shader was compiled");
 
-            // Provided by ghgl
+            // Provided by ghgl. See FrameTextures for the first two
+            Register(FrameTextures.InitialColor, ShaderValueType.Texture2D, "the colors in the viewport before any shader components are drawn. (0,0) is the upper left, the same as SV_Position");
+            Register(FrameTextures.InitialDepth, ShaderValueType.Texture2D, "the depth in the viewport before any shader components are drawn, in the red channel. 0 is near and 1 is far. (0,0) is the upper left, the same as SV_Position");
             Register("_frameSize", ShaderValueType.Float2, "width and height of overall rendered frame in pixels", display =>
             {
                 var size = display.FrameSize;

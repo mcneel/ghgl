@@ -33,6 +33,11 @@ Rhino supports, including Metal on Mac. The source has one `[shader("vertex")]` 
 - An input named `_instanceCount` draws everything more than once, with a different `SV_InstanceID`. Declare
   `uniform int _instanceCount` to also use the number in the shader
 - Texture coordinate (0,0) is the lower left of an image. In GLSL shaders it is the upper left
+- Declare `Texture2D _colorBuffer` or `Texture2D _depthBuffer` to read what Rhino drew before any shader components.
+  Connect the C or D output of a component to an input for a `Texture2D` to read the frame after that component is
+  drawn. These have one texel for each pixel and (0,0) is the upper left, so
+  `_colorBuffer.Load(int3(int2(position.xy), 0))` is the pixel that is being drawn when `position` is the
+  `SV_Position` input of the fragment function. Depth is in the red channel, from 0 (near) to 1 (far)
 
 Slang samples are in `samples/slang`. These were made for Slang and are good ones to start with:
 
@@ -46,21 +51,26 @@ Slang samples are in `samples/slang`. These were made for Slang and are good one
 - `section_cut` - cuts a mesh with a plane, with a glowing edge and a different color inside
 - `facade` - panels on a curved wall that close in the sun and open near a point
 - `ocean` - waves with foam that reflect the sky, drawn without a mesh
+- `sketch` - redraws the open model as a pencil sketch. Uses `_colorBuffer` and `_depthBuffer`
+- `depth_of_field` - blurs what is not in focus. Three components that use the C and D outputs of each other
 
 The rest are copies of definitions in `samples`, `docs` and `src/tests`.
 Most of them also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
 how to replace a geometry shader: `billboard_02`, `edgedraw`, `point_at`, `rectangles`, `sprite`, `symbols` and
 `ticks`.
 
-Definitions made with older versions keep using GLSL, which is only drawn when Rhino uses OpenGL. The
-language can be changed by right clicking on a component. This does not translate the code.
+Definitions made with older versions keep using GLSL, which is only drawn when Rhino uses OpenGL. Right click
+on a component and use _Convert to Slang_ to translate its code. GLSL components have a message about this. The GLSL code is kept, and _Shading Language_
+switches between the two without translating anything.
 
-Slang shaders can not do the following yet. Use GLSL when these are needed.
+- Components with a geometry, tessellation or transform feedback shader can not be converted
+- Components that are connected by their C and D outputs all need to be converted
+- A uniform with a default value and no input becomes a constant
 
-- `_colorBuffer`, `_depthBuffer`, and using the output of one component as the input of another
-- Geometry and tessellation shaders. Lists in a `StructuredBuffer` can often be used instead. This
-  example draws a square for each point when the draw mode is GL_TRIANGLES, _Vertex Count_ is 6 and
-  `_instanceCount` is the number of points
+Slang shaders can not have geometry or tessellation functions, because these do not exist on every
+display technology. Lists in a `StructuredBuffer` can often be used instead. This example draws a
+square for each point when the draw mode is GL_TRIANGLES, _Vertex Count_ is 6 and `_instanceCount` is
+the number of points.
 
 ```slang
 uniform float4x4 _worldToClip;
