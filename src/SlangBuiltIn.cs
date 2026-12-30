@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using Rhino.Display;
 
 namespace ghgl
@@ -54,6 +55,18 @@ namespace ghgl
             new SlangBuiltIn("_meshVertexColor", ShaderValueType.Float4, 0, "mesh vertex color", null),
         };
 
+        /// <summary>Only for compute functions. ComputeIteration sets these</summary>
+        public static IReadOnlyList<SlangBuiltIn> ComputeUniforms { get; } = new[]
+        {
+            new SlangBuiltIn(ComputeIteration.CountName, ShaderValueType.Int, 0, "number of results. Can also be int2 or int3 when the _count input has more than one number", null),
+            new SlangBuiltIn(ComputeIteration.StepName, ShaderValueType.Int, 0, "number of times that this ran since the start. 0 is the first time", null),
+        };
+
+        public static SlangBuiltIn FindComputeUniform(string name)
+        {
+            return ComputeUniforms.FirstOrDefault(b => b.Name == name);
+        }
+
         public static SlangBuiltIn FindUniform(string name)
         {
             return _uniforms.Find(b => b.Name == name);
@@ -62,7 +75,7 @@ namespace ghgl
         /// <summary>
         /// Set the value of a uniform if ghgl provides it and it is declared with the right type
         /// </summary>
-        public static void Set(ShaderDraw draw, ShaderParameter parameter, DisplayPipeline display)
+        public static void Set(ShaderValues shader, ShaderParameter parameter, DisplayPipeline display)
         {
             var builtIn = FindUniform(parameter.Name);
             if (builtIn?.GetValue == null || !builtIn.IsDeclaredAs(parameter))
@@ -71,9 +84,9 @@ namespace ghgl
             Array values = builtIn.GetValue(display);
             int componentCount = values.Length / Math.Max(1, builtIn.ArrayCount);
             if (values is float[] floats)
-                draw.SetUniformArray(parameter.Name, componentCount, floats);
+                shader.SetUniformArray(parameter.Name, componentCount, floats);
             else
-                draw.SetUniformArray(parameter.Name, componentCount, (int[])values);
+                shader.SetUniformArray(parameter.Name, componentCount, (int[])values);
         }
 
         public bool IsDeclaredAs(ShaderParameter parameter)

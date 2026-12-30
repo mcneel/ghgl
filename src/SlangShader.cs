@@ -78,8 +78,14 @@ namespace ghgl
                 technology = Rhino.Runtime.HostUtils.RunningOnOSX ? DisplayTechnology.Metal : DisplayTechnology.Direct3d11;
             if (_program == null)
                 _program = new ShaderProgram(_code);
-            return _program.Compile(technology);
+            return _program.Compile(technology) && _program.IsCompute == IsCompute;
         }
+
+        /// <summary>true for a GL Compute component, which has a compute function instead of vertex and fragment functions</summary>
+        public bool IsCompute { get; set; }
+
+        /// <summary>null when the code has not been compiled</summary>
+        public ShaderProgram Program => _program;
 
         public bool NeedsCompile => _program == null;
 
@@ -89,6 +95,12 @@ namespace ghgl
         {
             if (string.IsNullOrWhiteSpace(_code))
                 return new[] { new CompileError("The shader does not have any source code") };
+            if (_program != null && _program.IsCompiled && _program.IsCompute != IsCompute)
+            {
+                return new[] { new CompileError(IsCompute ?
+                    "The code needs a function that is marked with [shader(\"compute\")]. Use a GL Shader component to draw" :
+                    "This is a compute function. Use a GL Compute component to run it") };
+            }
             return Diagnostics.Where(d => d.IsError).Select(d => new CompileError(d.Message, d.Line)).ToArray();
         }
 
@@ -96,6 +108,11 @@ namespace ghgl
         /// Copies of the frame that this shader reads. See FrameTextures
         /// </summary>
         public IEnumerable<string> FrameTextureIds => _iterations.Take(_iterationCount).SelectMany(i => i.FrameTextureIds);
+
+        /// <summary>
+        /// Results of GL Compute components that this shader reads. See ComputeOutput
+        /// </summary>
+        public IEnumerable<string> ComputeBufferIds => _iterations.Take(_iterationCount).SelectMany(i => i.ComputeBufferIds);
 
         public bool IsAnimated => _program != null && _program.Parameters.Any(p => SlangBuiltIn.IsAnimated(p.Name));
 
@@ -123,7 +140,7 @@ namespace ghgl
             _iterationCount = Math.Max(_iterationCount, iteration + 1);
             var item = _iterations[iteration];
             item.SetInputs(inputs, meshes, vertexCount, folder);
-            if (_program == null || !_program.IsCompiled)
+            if (_program == null || !_program.IsCompiled || _program.IsCompute)
                 return Array.Empty<string>();
             item.Update(_program, drawMode);
             return item.Problems;
@@ -147,6 +164,9 @@ namespace ghgl
                     ReportDrawError(_program.Diagnostics.FirstOrDefault(d => d.IsError)?.ToString());
                 return false;
             }
+
+            if (_program.IsCompute)
+                return false;
 
             if (_iterations.Count > _iterationCount)
             {
@@ -187,7 +207,7 @@ namespace ghgl
     /// Data for one iteration of a component. This is kept between solutions so meshes and images
     /// that did not change are not copied to the GPU again.
     /// </summary>
-    class SlangIteration : IDisposable
+    class SlangIteration : ShaderInputs, IDisposable
     {
         /// <summary>
         /// Input that sets how many vertices are drawn, for shaders that use SV_VertexID. This is
@@ -212,27 +232,16 @@ namespace ghgl
             }
         }
 
-        readonly int _index;
         readonly List<Item> _items = new List<Item>();
-        readonly List<string> _problems = new List<string>();
-        // Names of Texture2D variables, and the copy of the frame that each one reads
-        readonly Dictionary<string, string> _frameTextures = new Dictionary<string, string>();
-        Dictionary<string, List<IGH_Goo>> _inputs = new Dictionary<string, List<IGH_Goo>>();
         List<Mesh> _meshes;
         int _vertexCount;
-        string _folder;
         ShaderProgram _program; // what _items were made for
         uint _drawMode;
         bool _changed = true;
 
-        public SlangIteration(int index)
+        public SlangIteration(int index) : base(index)
         {
-            _index = index;
         }
-
-        public IReadOnlyList<string> Problems => _problems;
-
-        public IEnumerable<string> FrameTextureIds => _frameTextures.Values;
 
         public void Dispose()
         {
@@ -261,8 +270,7 @@ namespace ghgl
             _changed = false;
             _program = program;
             _drawMode = drawMode;
-            _problems.Clear();
-            _frameTextures.Clear();
+            ClearResults();
 
             int count = _meshes?.Count ?? 1;
             while (_items.Count > count)
@@ -294,13 +302,11 @@ namespace ghgl
                     if (!HasInput(parameter.Name))
                         SlangBuiltIn.Set(item.Draw, parameter, display);
                 }
-                foreach (var frameTexture in _frameTextures)
+                SetFrameTextures(item.Draw);
+                if (!SetComputeBuffers(item.Draw, program, out string bufferError))
                 {
-                    var texture = FrameTextures.Find(frameTexture.Value);
-                    if (texture != null)
-                        item.Draw.SetTexture(frameTexture.Key, texture);
-                    else
-                        item.Draw.RemoveValue(frameTexture.Key); // reads as 0
+                    rc = bufferError ?? rc;
+                    continue;
                 }
                 if (!item.Draw.Draw(display, program, out string error))
                     rc = error;
@@ -308,38 +314,20 @@ namespace ghgl
             return rc;
         }
 
-        bool HasInput(string name) => _inputs.TryGetValue(name, out var goo) && goo.Count > 0;
-
-        void AddProblem(string problem)
-        {
-            if (!_problems.Contains(problem)) // every mesh has the same ones
-                _problems.Add(problem);
-        }
-
         void UpdateItem(Item item, int itemIndex, Mesh mesh)
         {
-            item.CanDraw = UpdateGeometry(item, mesh);
+            // Rhino can draw while an image is downloaded. Wait until everything is set
+            item.CanDraw = false;
+            bool canDraw = UpdateGeometry(item, mesh);
             // Look for problems with these even if there is nothing to draw
             foreach (var parameter in _program.Parameters)
             {
-                if (!UpdateParameter(item, parameter, itemIndex))
-                    item.CanDraw = false;
+                if (!UpdateParameter(item.Draw, item.Textures, parameter, itemIndex))
+                    canDraw = false;
             }
 
             item.Draw.InstanceCount = TryGetCount(InstanceCountName, out int instances) ? instances : 1;
-        }
-
-        bool TryGetCount(string name, out int count)
-        {
-            count = 0;
-            if (!HasInput(name))
-                return false;
-            var value = new float[1];
-            if (GooConverter.ToFloats(_inputs[name][0], value, 0, 1))
-                count = Math.Max(0, (int)value[0]);
-            else
-                AddProblem($"{name} is not a number");
-            return true;
+            item.CanDraw = canDraw;
         }
 
         // Returns: false if there is nothing that can be drawn
@@ -479,212 +467,6 @@ namespace ghgl
                 }
             }
             return indices.ToArray();
-        }
-
-        // Returns: false if the shader can not be drawn
-        bool UpdateParameter(Item item, ShaderParameter parameter, int itemIndex)
-        {
-            string name = parameter.Name;
-            if (parameter.ValueType == ShaderValueType.Sampler)
-                return true; // Rhino sets these
-
-            if (!HasInput(name))
-            {
-                item.Draw.RemoveValue(name);
-                item.Textures.Remove(name);
-                if (parameter.ValueType == ShaderValueType.StructuredBuffer)
-                {
-                    AddProblem($"There is no data for buffer '{name}'");
-                    return false;
-                }
-                if (parameter.IsBuiltIn)
-                    return true;
-
-                var builtIn = SlangBuiltIn.FindUniform(name);
-                if (builtIn != null)
-                {
-                    if (!builtIn.IsDeclaredAs(parameter))
-                        AddProblem($"'{name}' needs to be declared as {builtIn.UniformDeclaration}");
-                    else if (parameter.ValueType == ShaderValueType.Texture2D)
-                        _frameTextures[name] = name;
-                }
-                else
-                    AddProblem($"There is no data for '{name}'");
-                return true;
-            }
-
-            var goo = _inputs[name];
-            switch (parameter.ValueType)
-            {
-                case ShaderValueType.Texture2D:
-                    SetTexture(item, name, goo[0]);
-                    return true;
-                case ShaderValueType.StructuredBuffer:
-                    return SetBuffer(item.Draw, parameter, goo);
-            }
-
-            if (!TryGetComponents(parameter.ValueType, out bool isFloat, out int components))
-            {
-                AddProblem($"The type of '{name}' is not supported");
-                return true;
-            }
-
-            int count;
-            if (parameter.ArrayCount > 0)
-                count = Math.Min(parameter.ArrayCount, goo.Count);
-            else
-            {
-                // Lists are matched to iterations of the component or to its meshes
-                int index = Math.Min(itemIndex, goo.Count - 1);
-                if (itemIndex == 0 && _index < goo.Count)
-                    index = _index;
-                goo = new List<IGH_Goo> { goo[index] };
-                count = 1;
-            }
-            if (isFloat)
-                item.Draw.SetUniformArray(name, components, ToFloats(name, parameter.ValueType, goo, count, components));
-            else
-                item.Draw.SetUniformArray(name, components, ToInts(name, parameter.ValueType, goo, count, components));
-            return true;
-        }
-
-        bool SetBuffer(ShaderDraw draw, ShaderParameter parameter, List<IGH_Goo> goo)
-        {
-            string name = parameter.Name;
-            var type = parameter.BufferElementType;
-            if (!TryGetComponents(type, out bool isFloat, out int components) || components > 4)
-            {
-                AddProblem($"The elements of buffer '{name}' need to be float, int, uint or vectors of them");
-                return false;
-            }
-            if (isFloat)
-            {
-                var f = ToFloats(name, type, goo, goo.Count, components);
-                switch (components)
-                {
-                    case 1: return draw.SetBuffer(name, f);
-                    case 2: return draw.SetBuffer(name, Group(f, 2, i => new Point2f(f[i], f[i + 1])));
-                    case 3: return draw.SetBuffer(name, Group(f, 3, i => new Point3f(f[i], f[i + 1], f[i + 2])));
-                    default: return draw.SetBuffer(name, Group(f, 4, i => new Vec4(f[i], f[i + 1], f[i + 2], f[i + 3])));
-                }
-            }
-            var n = ToInts(name, type, goo, goo.Count, components);
-            switch (components)
-            {
-                case 1: return draw.SetBuffer(name, n);
-                case 2: return draw.SetBuffer(name, Group(n, 2, i => new Int2 { X = n[i], Y = n[i + 1] }));
-                case 3: return draw.SetBuffer(name, Group(n, 3, i => new Int3 { X = n[i], Y = n[i + 1], Z = n[i + 2] }));
-                default: return draw.SetBuffer(name, Group(n, 4, i => new Int4 { X = n[i], Y = n[i + 1], Z = n[i + 2], W = n[i + 3] }));
-            }
-        }
-
-        struct Int2 { public int X, Y; }
-        struct Int3 { public int X, Y, Z; }
-        struct Int4 { public int X, Y, Z, W; }
-
-        static T[] Group<T>(Array values, int size, Func<int, T> create)
-        {
-            var rc = new T[values.Length / size];
-            for (int i = 0; i < rc.Length; i++)
-                rc[i] = create(i * size);
-            return rc;
-        }
-
-        void SetTexture(Item item, string name, IGH_Goo goo)
-        {
-            // Something that is different when the image is different
-            object key = null;
-            GLSLViewModel.SamplerUniformData image = null;
-            bool dispose = false;
-            if (goo != null && goo.CastTo(out string path) && !string.IsNullOrWhiteSpace(path))
-            {
-                if (FrameTextures.IsComponentOutput(path, out _))
-                {
-                    item.Textures.Remove(name);
-                    _frameTextures[name] = path;
-                    return;
-                }
-                bool isUrl = path.StartsWith("http:/", StringComparison.OrdinalIgnoreCase) ||
-                    path.StartsWith("https:/", StringComparison.OrdinalIgnoreCase);
-                if (!isUrl && !System.IO.File.Exists(path) && _folder != null)
-                    path = System.IO.Path.Combine(_folder, System.IO.Path.GetFileName(path));
-                key = System.IO.File.Exists(path) ? $"{path}|{System.IO.File.GetLastWriteTimeUtc(path).Ticks}" : path;
-                image = new GLSLViewModel.SamplerUniformData(name, path);
-                dispose = true;
-            }
-            else if (goo != null && goo.CastTo(out System.Drawing.Bitmap bitmap) && bitmap != null)
-            {
-                key = bitmap;
-                image = new GLSLViewModel.SamplerUniformData(name, bitmap);
-            }
-
-            if (key != null && item.Textures.TryGetValue(name, out object existing) && Equals(existing, key))
-                return;
-            item.Textures.Remove(name);
-            var pixels = image?.GetBitmap();
-            if (pixels == null)
-            {
-                item.Draw.RemoveValue(name);
-                AddProblem($"Could not get an image for '{name}'");
-                return;
-            }
-            if (item.Draw.SetTexture(name, pixels))
-                item.Textures[name] = key;
-            if (dispose)
-                pixels.Dispose();
-        }
-
-        // The last value is repeated when the list is too short
-        float[] ToFloats(string name, ShaderValueType type, List<IGH_Goo> goo, int count, int components)
-        {
-            if (goo.Count > 1 && goo.Count < count)
-                AddProblem($"'{name}' has {goo.Count} values, but {count} are needed. The last one is repeated");
-            var rc = new float[count * components];
-            for (int i = 0; i < count; i++)
-            {
-                var value = goo[Math.Min(i, goo.Count - 1)];
-                if (!GooConverter.ToFloats(value, rc, i * components, components))
-                    AddProblem($"Could not convert {value?.TypeName ?? "null"} to {type.ToString().ToLowerInvariant()} for '{name}'");
-            }
-            return rc;
-        }
-
-        int[] ToInts(string name, ShaderValueType type, List<IGH_Goo> goo, int count, int components)
-        {
-            if (components == 1)
-            {
-                // Floats can not hold every int
-                var ints = new int[count];
-                bool allInts = goo.Count >= count || goo.Count == 1;
-                for (int i = 0; i < count && allInts; i++)
-                    allInts = GooConverter.TryGetInt(goo[Math.Min(i, goo.Count - 1)], out ints[i]);
-                if (allInts)
-                    return ints;
-            }
-            return Array.ConvertAll(ToFloats(name, type, goo, count, components), f => (int)f);
-        }
-
-        static bool TryGetComponents(ShaderValueType type, out bool isFloat, out int components)
-        {
-            isFloat = false;
-            components = 0;
-            if (type >= ShaderValueType.Float && type <= ShaderValueType.Float4)
-            {
-                isFloat = true;
-                components = type - ShaderValueType.Float + 1;
-            }
-            else if (type >= ShaderValueType.Int && type <= ShaderValueType.Int4)
-                components = type - ShaderValueType.Int + 1;
-            else if (type >= ShaderValueType.UInt && type <= ShaderValueType.UInt4)
-                components = type - ShaderValueType.UInt + 1;
-            else if (type == ShaderValueType.Bool)
-                components = 1;
-            else if (type == ShaderValueType.Float3x3 || type == ShaderValueType.Float4x4)
-            {
-                isFloat = true;
-                components = type == ShaderValueType.Float3x3 ? 9 : 16;
-            }
-            return components > 0;
         }
     }
 
