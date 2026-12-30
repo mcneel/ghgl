@@ -53,6 +53,7 @@ Slang samples are in `samples/slang`. These were made for Slang and are good one
 - `ocean` - waves with foam that reflect the sky, drawn without a mesh
 - `sketch` - redraws the open model as a pencil sketch. Uses `_colorBuffer` and `_depthBuffer`
 - `depth_of_field` - blurs what is not in focus. Three components that use the C and D outputs of each other
+- `particles` - particles that bounce off a sphere that can be dragged. Uses a GL Compute component
 
 The rest are copies of definitions in `samples`, `docs` and `src/tests`.
 Most of them also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
@@ -98,6 +99,33 @@ float4 fragmentMain() : SV_Target
   return color;
 }
 ```
+
+#### Compute shaders
+
+The GL Compute component runs a Slang function that is marked with `[shader("compute")]`. It writes to
+`RWStructuredBuffer` variables, and each of these is an output of the component. Connect an output to an
+input for a `StructuredBuffer` of a GL Shader or another GL Compute component. The results stay on the GPU,
+so a panel only shows text that identifies them.
+
+- An input with the name of a `RWStructuredBuffer` sets its starting values. They are 0 without one
+- The function is called once for each starting value. Add an input named `_count` to use another number. Two or
+  three numbers are for functions that use more than `id.x`. Declare `uniform int _count` (or `int2`, `int3`) to
+  use it in the code
+- The function is called in groups with the size in `[numthreads]`, so it can be called more often than `_count`. Check
+  this before writing
+- Right click on the component and use _Run_ to choose when it runs. _Every Frame_ continues with the results of the
+  previous frame. _When Inputs Change_ calculates once from the starting values
+- A simulation starts over when the starting values, `_count` or the code change, but not when other inputs do.
+  _Restart_ in the menu or an input named `_reset` also do that. It stays at the first step while `_reset` is true
+- `uniform int _step` is 0 the first time and `uniform float _timeDelta` is the seconds since the last step. It is
+  never more than 0.1
+- Declare `StructuredBuffer<float4> _previous_position` to read the results of the last step while writing to
+  `RWStructuredBuffer<float4> position`. Use this when results depend on each other
+- It only runs while a GL Shader that uses the results is visible, and once for each frame no matter how many
+  viewports there are
+- Outputs are updated when the editor is closed
+
+`RWTexture2D` is not supported yet, and results can not be used by other Grasshopper components.
 
 #### Build and Publish
 

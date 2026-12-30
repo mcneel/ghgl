@@ -63,13 +63,15 @@ namespace ghgl.CodeEditor
            if (_slangKeywords == null)
            {
                string keywords = "uniform struct float float2 float3 float4 float3x3 float4x4 int int2 int3 int4 " +
-                   "uint uint2 uint3 uint4 bool Texture2D SamplerState StructuredBuffer SV_Position SV_Target " +
+                   "uint uint2 uint3 uint4 bool Texture2D SamplerState StructuredBuffer RWStructuredBuffer SV_DispatchThreadID numthreads SV_Position SV_Target " +
                    "SV_VertexID SV_InstanceID SV_IsFrontFace mul normalize dot cross lerp saturate frac " +
                    "if else for return void nointerpolation discard const static";
                _slangKeywords = keywords.Split(' ');
                Array.Sort(_slangKeywords);
                var names = new List<string>();
                foreach (var builtin in SlangBuiltIn.Uniforms)
+                   names.Add(builtin.Name);
+               foreach (var builtin in SlangBuiltIn.ComputeUniforms)
                    names.Add(builtin.Name);
                foreach (var builtin in SlangBuiltIn.VertexInputs)
                    names.Add(builtin.Name);

@@ -135,9 +135,12 @@ namespace ghgl
 
 
             DataContext = model;
-            Title = isSlang ? $"Slang Shader - {componentName}" : $"GLSL Shader - {componentName}";
+            bool isCompute = isSlang && model.Slang.IsCompute;
+            Title = isCompute ? $"Slang Compute Shader - {componentName}" : isSlang ? $"Slang Shader - {componentName}" : $"GLSL Shader - {componentName}";
 
             var uniformBuiltinMenu = new ButtonMenuItem { Text = "Insert Built-In Uniform" };
+            if (isCompute)
+                AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.ComputeUniforms, bi => $"{bi.UniformDeclaration};");
             if (isSlang)
                 AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.Uniforms, bi => $"{bi.UniformDeclaration};");
             else foreach(var bi in BuiltIn.GetUniformBuiltIns())
@@ -208,7 +211,8 @@ namespace ghgl
                 var edit = (ButtonMenuItem)Menu.Items[1];
                 edit.Items.Clear();
                 edit.Items.Add(uniformBuiltinMenu);
-                edit.Items.Add(attributeBuiltinMenu);
+                if (!isCompute)
+                    edit.Items.Add(attributeBuiltinMenu);
                 Menu.Items.RemoveAt(2);
             }
             Resizable = true;

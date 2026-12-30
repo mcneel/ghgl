@@ -627,11 +627,20 @@ namespace ghgl
                 data.SetData(1, FrameTextures.OutputId(InstanceGuid, false));
             }
 
+            var inputs = GetInputs(this, data, startIndex);
+            foreach (string problem in _model.Slang.SetInputs(data.Iteration, inputs, GetMeshes(data), _model.DrawMode, _model.VertexCount, GetFolder(this)))
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, problem);
+        }
+
+        /// <summary>Get the data for one iteration of a component by the name of each input</summary>
+        internal static Dictionary<string, List<IGH_Goo>> GetInputs(GH_Component component, IGH_DataAccess data, int startIndex)
+        {
+            var parameters = component.Params.Input;
             var inputs = new Dictionary<string, List<IGH_Goo>>();
-            for (int i = startIndex; i < Params.Input.Count; i++)
+            for (int i = startIndex; i < parameters.Count; i++)
             {
                 var goo = new List<IGH_Goo>();
-                if (Params.Input[i].Access == GH_ParamAccess.item)
+                if (parameters[i].Access == GH_ParamAccess.item)
                 {
                     IGH_Goo item = null;
                     if (data.GetData(i, ref item))
@@ -640,15 +649,35 @@ namespace ghgl
                 else
                     data.GetDataList(i, goo);
 
-                string name = Params.Input[i].NickName;
+                string name = parameters[i].NickName;
                 int bracket = name.IndexOf('[');
                 inputs[bracket < 0 ? name : name.Substring(0, bracket)] = goo;
             }
+            return inputs;
+        }
 
-            string documentPath = OnPingDocument()?.FilePath;
-            string folder = string.IsNullOrWhiteSpace(documentPath) ? null : System.IO.Path.GetDirectoryName(documentPath);
-            foreach (string problem in _model.Slang.SetInputs(data.Iteration, inputs, GetMeshes(data), _model.DrawMode, _model.VertexCount, folder))
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, problem);
+        /// <summary>Folder of the definition, or null if it was not saved</summary>
+        internal static string GetFolder(GH_Component component)
+        {
+            string path = component.OnPingDocument()?.FilePath;
+            return string.IsNullOrWhiteSpace(path) ? null : System.IO.Path.GetDirectoryName(path);
+        }
+
+        /// <summary>Box around all geometry that a component uses</summary>
+        internal static BoundingBox GetInputBox(GH_Component component)
+        {
+            var box = BoundingBox.Empty;
+            foreach (var param in component.Params.Input)
+            {
+                foreach (var goo in param.VolatileData.AllData(true))
+                {
+                    if (goo is IGH_GeometricGoo geometry)
+                        box.Union(geometry.Boundingbox);
+                    else if (ComputeOutput.IsOutput(goo, out string id))
+                        box.Union(ComputeOutput.FindComponent(id)?.InputBox ?? BoundingBox.Empty);
+                }
+            }
+            return box;
         }
 
         static Point2f[] GooListToPoint2fArray(List<IGH_Goo> list)
@@ -1171,16 +1200,23 @@ namespace ghgl
             var technology = args.Display.Technology;
             SlangShader.SetDrawnTechnology(technology);
             SlangBuiltIn.FrameTimes.BeginFrame(args.Display);
+            ComputeFrames.BeginViewport(args.Display);
 
             // This finds the frame textures that shaders use, which also decide the order
             var frameTextures = new HashSet<string>();
+            var computeComponents = new List<GLComputeComponent>();
             foreach (var component in _activeShaderComponents)
             {
                 if (component._model.Language != ShaderLanguage.Slang || component.Hidden)
                     continue;
                 if (component._model.Slang.Prepare(args.Display, component._model.DrawMode))
+                {
                     frameTextures.UnionWith(component._model.Slang.FrameTextureIds);
+                    GLComputeComponent.Prepare(args.Display, component._model.Slang.ComputeBufferIds, computeComponents);
+                }
             }
+            foreach (var component in computeComponents)
+                frameTextures.UnionWith(component.Compute.FrameTextureIds);
             SortComponents();
 
             // Do not touch OpenGL unless there is something that needs it
@@ -1198,6 +1234,12 @@ namespace ghgl
             using (IDisposable lifetimeObject = drawGlsl ? PerFrameCache.BeginFrame(args.Display, glslComponents) : null)
             {
                 FrameTextures.BeginFrame(args.Display, frameTextures);
+                foreach (var component in computeComponents)
+                {
+                    component.Compute.Run(args.Display);
+                    if (component.Compute.IsAnimated && !GLSLEditorDialog.EditorsOpen)
+                        AnimationTimerEnabled = true;
+                }
                 foreach (var component in _activeShaderComponents)
                 {
                     if (component.Hidden)
@@ -1243,14 +1285,7 @@ namespace ghgl
             get
             {
                 var box = base.ClippingBox;
-                foreach (var param in Params.Input)
-                {
-                    foreach (var goo in param.VolatileData.AllData(true))
-                    {
-                        if (goo is IGH_GeometricGoo geometry)
-                            box.Union(geometry.Boundingbox);
-                    }
-                }
+                box.Union(GetInputBox(this));
                 // Shaders can also make their own geometry. The location of that is not known, but
                 // the box has to be valid for it to be drawn.
                 return box.IsValid ? box : new BoundingBox(Point3d.Origin, Point3d.Origin);
