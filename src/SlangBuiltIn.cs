@@ -58,6 +58,7 @@ namespace ghgl
             new SlangBuiltIn(ComputeIteration.CountName, ShaderValueType.Int, 0, "number of results. Can also be int2 or int3 when the _count input has more than one number"),
             new SlangBuiltIn(ComputeIteration.TextureSizeName, ShaderValueType.Int2, 0, "width and height of the textures that are written, in pixels"),
             new SlangBuiltIn(ComputeIteration.StepName, ShaderValueType.Int, 0, "number of times that this ran since the start. 0 is the first time"),
+            new SlangBuiltIn(ComputeIteration.RepeatName, ShaderValueType.Int, 0, "number of times that this function already ran in this step, for code with several functions and an input named _repeat_ followed by the name of the function"),
         };
 
         public static SlangBuiltIn FindComputeUniform(string name)

@@ -27,7 +27,7 @@ namespace ghgl
     class SlangShader
     {
         string _code = "";
-        ShaderProgram _program;
+        ShaderProgram _program; // null for a GL Compute component
         readonly List<SlangIteration> _iterations = new List<SlangIteration>();
         int _iterationCount;
         string _lastDrawError;
@@ -44,6 +44,8 @@ namespace ghgl
                 _code = value;
                 _program?.Dispose();
                 _program = null;
+                ComputeProgram?.Dispose();
+                ComputeProgram = null;
                 _lastDrawError = null;
             }
         }
@@ -76,25 +78,53 @@ namespace ghgl
             var technology = ViewportTechnology;
             if (technology == DisplayTechnology.None)
                 technology = Rhino.Runtime.HostUtils.RunningOnOSX ? DisplayTechnology.Metal : DisplayTechnology.Direct3d11;
+<<<<<<< Updated upstream
             if (_program == null)
                 _program = new ShaderProgram(_code);
             return _program.Compile(technology) && _program.IsCompute == IsCompute;
+=======
+            if (IsWrangle)
+            {
+                Wrangle = Wrangle ?? new WrangleSource(_code);
+                if (Wrangle.Error != null)
+                    return false;
+            }
+            if (IsCompute)
+            {
+                ComputeProgram = ComputeProgram ?? new ComputeProgram(Wrangle?.ShaderCode ?? _code);
+                return ComputeProgram.Compile(technology) && ComputeProgram.IsCompute;
+            }
+            _program = _program ?? new ShaderProgram(_code);
+            return _program.Compile(technology) && !_program.IsCompute;
+>>>>>>> Stashed changes
         }
 
-        /// <summary>true for a GL Compute component, which has a compute function instead of vertex and fragment functions</summary>
+        /// <summary>true for a GL Compute component, which has compute functions instead of vertex and fragment functions</summary>
         public bool IsCompute { get; set; }
 
+<<<<<<< Updated upstream
         /// <summary>null when the code has not been compiled</summary>
         public ShaderProgram Program => _program;
+=======
+        /// <summary>true for a GL Wrangle component. The code is only a function that a compute function calls</summary>
+        public bool IsWrangle { get; set; }
 
-        public bool NeedsCompile => _program == null;
+        /// <summary>What was found in the code of a GL Wrangle component. null when it has not been compiled</summary>
+        public WrangleSource Wrangle { get; private set; }
 
-        public IReadOnlyList<ShaderDiagnostic> Diagnostics => _program?.Diagnostics ?? Array.Empty<ShaderDiagnostic>();
+        /// <summary>null when the code has not been compiled, or this is not for a GL Compute component</summary>
+        public ComputeProgram ComputeProgram { get; private set; }
+>>>>>>> Stashed changes
+
+        public bool NeedsCompile => IsCompute ? ComputeProgram == null : _program == null;
+
+        public IReadOnlyList<ShaderDiagnostic> Diagnostics => ComputeProgram?.Diagnostics ?? _program?.Diagnostics ?? Array.Empty<ShaderDiagnostic>();
 
         public CompileError[] CompileErrors()
         {
             if (string.IsNullOrWhiteSpace(_code))
                 return new[] { new CompileError("The shader does not have any source code") };
+<<<<<<< Updated upstream
             if (_program != null && _program.IsCompiled && _program.IsCompute != IsCompute)
             {
                 return new[] { new CompileError(IsCompute ?
@@ -102,6 +132,18 @@ namespace ghgl
                     "This is a compute function. Use a GL Compute component to run it") };
             }
             return Diagnostics.Where(d => d.IsError).Select(d => new CompileError(d)).ToArray();
+=======
+            if (Wrangle?.Error != null)
+                return new[] { new CompileError(Wrangle.Error) };
+            if (ComputeProgram != null && ComputeProgram.IsCompiled && !ComputeProgram.IsCompute)
+                return new[] { new CompileError("The code needs a function that is marked with [shader(\"compute\")]. Use a GL Shader component to draw") };
+            if (_program != null && _program.IsCompiled && _program.IsCompute)
+                return new[] { new CompileError("This is a compute function. Use a GL Compute component to run it") };
+            if (ComputeProgram != null && Wrangle == null)
+                return ComputeProgram.Errors.ToArray();
+            return Diagnostics.Where(d => d.IsError).Select(d => IsGenerated(d) ?
+                new CompileError($"In the parameters of {WrangleSource.FunctionName}. {d.Message.Trim()}") : new CompileError(d)).ToArray();
+>>>>>>> Stashed changes
         }
 
         /// <summary>
@@ -277,8 +319,20 @@ namespace ghgl
             _program = program;
             _drawMode = drawMode;
             ClearResults();
+<<<<<<< Updated upstream
             UpdateMeshes(program);
             UpdateGrids(program);
+=======
+            UpdateMeshes(program.Parameters);
+            UpdateGrids(program.Parameters);
+            _vertexCountId = _meshes == null ? FindCountOutput(VertexCountName) : null;
+            _instanceCountId = FindCountOutput(InstanceCountName);
+            // So the components that count run before this
+            if (_vertexCountId != null)
+                _computeResults[VertexCountName] = _vertexCountId;
+            if (_instanceCountId != null)
+                _computeResults[InstanceCountName] = _instanceCountId;
+>>>>>>> Stashed changes
 
             int count = _meshes?.Count ?? 1;
             while (_items.Count > count)
@@ -306,8 +360,13 @@ namespace ghgl
                 item.Draw.DepthTesting = depthTesting;
                 item.Draw.DepthWriting = depthWriting;
                 SetFrameTextures(item.Draw);
+<<<<<<< Updated upstream
                 if (!SetComputeResults(item.Draw, program, out string resultError) ||
                     !SetGrids(item.Draw, display, display.Technology, null, out resultError))
+=======
+                if (!SetComputeResults(item.Draw, program.Parameters, out string resultError) || !SetCounts(item.Draw, out resultError) ||
+                    !SetGrids(item.Draw, display, display.Technology, null, null, out resultError))
+>>>>>>> Stashed changes
                 {
                     rc = resultError ?? rc;
                     continue;
@@ -335,6 +394,17 @@ namespace ghgl
             item.CanDraw = canDraw;
         }
 
+<<<<<<< Updated upstream
+=======
+        int GetMaximumCount(string name)
+        {
+            int rc = FindMaximumCount(_program.Parameters);
+            if (rc == 0)
+                AddProblem($"Add an input named {MaximumCountName} with the largest number that {name} can be");
+            return rc;
+        }
+
+>>>>>>> Stashed changes
         // Returns: false if there is nothing that can be drawn
         bool UpdateGeometry(Item item, Mesh mesh)
         {

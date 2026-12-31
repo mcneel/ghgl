@@ -115,7 +115,7 @@ namespace ghgl
     }
 
     /// <summary>
-    /// Runs the compute function of a GL Compute component. This and ComputeIteration are the only
+    /// Runs the compute functions of a GL Compute component. This and ComputeIteration are the only
     /// places that use Rhino.Display.GpuCompute.
     /// </summary>
     class ComputeShader : IDisposable
@@ -142,7 +142,7 @@ namespace ghgl
         {
             get
             {
-                var program = _shader.Program;
+                var program = _shader.ComputeProgram;
                 if (program == null || !program.IsCompiled || !program.IsCompute)
                     return Array.Empty<ShaderParameter>();
                 return program.Parameters.Where(ComputeIteration.IsOutput).ToList();
@@ -177,7 +177,7 @@ namespace ghgl
             _iterationCount = Math.Max(_iterationCount, iteration + 1);
             var item = _iterations[iteration];
             item.SetInputs(inputs, folder);
-            var program = _shader.Program;
+            var program = _shader.ComputeProgram;
             if (program == null || !program.IsCompiled || !program.IsCompute)
                 return Array.Empty<string>();
             item.Update(program);
@@ -198,14 +198,14 @@ namespace ghgl
         public bool Prepare(DisplayTechnology technology)
         {
             // Solutions and the editor compile new code. See SlangShader.Prepare
-            var program = _shader.Program;
+            var program = _shader.ComputeProgram;
             if (program == null)
                 return false;
             bool wasCompiled = program.IsCompiled;
             if (!program.Compile(technology))
             {
                 if (wasCompiled)
-                    ReportError(program.Diagnostics.FirstOrDefault(d => d.IsError)?.ToString());
+                    ReportError(program.Errors.FirstOrDefault()?.ToString());
                 return false;
             }
             if (!program.IsCompute)
@@ -283,8 +283,21 @@ namespace ghgl
         /// step. For example _previous_position for a RWStructuredBuffer named position.
         /// </summary>
         public const string PreviousPrefix = "_previous_";
+        /// <summary>Start of the name of an input with the number of times to run a function in every step. 1 without it</summary>
+        public const string RepeatPrefix = "_repeat_";
+        /// <summary>Start of the name of an input that is used instead of _count for a function</summary>
+        public const string CountPrefix = "_count_";
+        /// <summary>Uniform with the number of times that this function already ran in this step</summary>
+        public const string RepeatName = "_repeat";
         const string TimeDeltaName = "_timeDelta";
         const int MaxGroups = 65535;
+<<<<<<< Updated upstream
+=======
+        // The GPU runs behind the CPU. Without waiting now and then a lot of iterations could not be canceled
+        const int RunsBeforeWaiting = 32;
+        // A step of several functions has a lot of small runs, and waiting in every frame would be slow
+        const int RunsBeforeWaitingForSeveral = 256;
+>>>>>>> Stashed changes
 
         const int MaxTextureSize = 16384;
 
@@ -293,8 +306,10 @@ namespace ghgl
         {
             /// <summary>ShaderBuffer or ShaderTexture</summary>
             public IDisposable Results { get; private set; }
-            /// <summary>null when the shader does not use it</summary>
+            /// <summary>Results before the last run. null when no function needs both</summary>
             public IDisposable Previous { get; private set; }
+            /// <summary>true when a function wrote to this since the start</summary>
+            public bool IsWritten { get; private set; }
 
             protected Output()
             {
@@ -307,18 +322,32 @@ namespace ghgl
 
             public void AddPrevious() => Previous = Create();
 
-            public bool SetStart() => SetStart(Results) && (Previous == null || SetStart(Previous));
-
-            /// <summary>Set the variables for the next step</summary>
-            public void SetVariables(GpuCompute compute, string name)
+            public bool SetStart()
             {
-                if (Previous != null)
+                IsWritten = false;
+                return SetStart(Results) && (Previous == null || SetStart(Previous));
+            }
+
+            /// <summary>Write to the other one, and read what was written the last time</summary>
+            public void Switch() => (Results, Previous) = (Previous, Results);
+
+            /// <summary>Set the variables for the next run of a function</summary>
+            /// <param name="compute"></param>
+            /// <param name="name"></param>
+            /// <param name="writes">the function has a variable to write this</param>
+            /// <param name="reads">the function has a variable to read what was written before</param>
+            /// <param name="canSwitch">false when Switch was already called for this step</param>
+            public void SetVariables(GpuCompute compute, string name, bool writes, bool reads, bool canSwitch)
+            {
+                if (writes && reads && canSwitch)
+                    Switch();
+                if (reads)
+                    SetVariable(compute, PreviousPrefix + name, writes || !canSwitch ? Previous : Results);
+                if (writes)
                 {
-                    // Read what was written the last time
-                    (Results, Previous) = (Previous, Results);
-                    SetVariable(compute, PreviousPrefix + name, Previous);
+                    SetVariable(compute, name, Results);
+                    IsWritten = true;
                 }
-                SetVariable(compute, name, Results);
             }
 
             public void Dispose()
@@ -370,12 +399,37 @@ namespace ghgl
         }
 
         readonly Dictionary<string, Output> _outputs = new Dictionary<string, Output>();
+        /// <summary>How to run one of the functions</summary>
+        class FunctionRun
+        {
+            readonly HashSet<string> _names;
+
+            public FunctionRun(ShaderProgram program)
+            {
+                Program = program;
+                _names = new HashSet<string>(program.Parameters.Select(p => p.Name));
+            }
+
+            public ShaderProgram Program { get; }
+            /// <summary>Empty when there is only one function</summary>
+            public string Name => Program.ComputeFunction;
+            public int RepeatCount = 1;
+            public int[] Counts;
+            public readonly int[] GroupCounts = new int[3];
+            /// <summary>Input with CountId, or null</summary>
+            public string CountInput;
+            /// <summary>Result of another component with the count, or null when Counts has it. See ComputeOutput</summary>
+            public string CountId;
+
+            public bool Uses(string name) => _names.Contains(name);
+        }
+
         readonly Dictionary<string, object> _textures = new Dictionary<string, object>();
-        readonly int[] _groupCounts = new int[3];
+        readonly List<FunctionRun> _runs = new List<FunctionRun>();
         int[] _counts = { 0, 0, 0 };
         int[] _textureSize = { 0, 0 };
         GpuCompute _compute;
-        ShaderProgram _program; // what _outputs were made for
+        ComputeProgram _program; // what _outputs were made for
         DisplayTechnology _technology = DisplayTechnology.None; // what has the results
         bool _inputsChanged = true; // Update has to be called
         bool _isValid;
@@ -383,6 +437,11 @@ namespace ghgl
         bool _hold; // stay at the start
         bool _dataChanged = true; // the results are for other inputs
         int _step;
+<<<<<<< Updated upstream
+=======
+        int _runsSinceWaiting;
+        long _startVersion; // of the results of other components that this started with
+>>>>>>> Stashed changes
         int _lastFrame = -1;
         DateTime _lastRunTime;
         DateTime _lastDrawTime; // last time that this ran for a view
@@ -526,8 +585,14 @@ namespace ghgl
                 _restart = true;
         }
 
+<<<<<<< Updated upstream
         /// <param name="program">must be a compiled compute function</param>
         public void Update(ShaderProgram program)
+=======
+        /// <param name="program">must be compiled compute functions</param>
+        /// <param name="wrangle">what the program was made from, or null</param>
+        public void Update(ComputeProgram program, WrangleSource wrangle)
+>>>>>>> Stashed changes
         {
             if (!_inputsChanged && _program == program)
                 return;
@@ -539,8 +604,8 @@ namespace ghgl
             _compute = _compute ?? new GpuCompute();
             ClearResults();
 
-            UpdateMeshes(program);
-            UpdateGrids(program);
+            UpdateMeshes(program.Parameters);
+            UpdateGrids(program.Parameters);
             var outputs = program.Parameters.Where(IsOutput).ToList();
             // Rhino can draw while an image is downloaded. Wait until everything is set
             _isValid = false;
@@ -556,6 +621,8 @@ namespace ghgl
                 isValid = UpdateBuffer(buffer) && isValid;
             foreach (var texture in textures)
                 isValid = UpdateTexture(texture) && isValid;
+            isValid = isValid && UpdateRuns();
+            CheckFunctionInputs();
             foreach (var parameter in program.Parameters.Where(p => !IsOutput(p)))
                 isValid = UpdateVariable(parameter) && isValid;
             SetMeshes(_compute);
@@ -565,17 +632,33 @@ namespace ghgl
         bool UpdateCounts(List<ShaderParameter> outputs)
         {
             var counts = new[] { 0, 1, 1 };
+<<<<<<< Updated upstream
             if (HasInput(CountName))
+=======
+            _countId = FindCountOutput(CountName);
+            if (_countId != null)
+            {
+                if (_wrangle != null)
+                {
+                    AddProblem($"{CountName} needs to be a number here. Only GL Compute and GL Shader can use a count that is on the GPU");
+                    return false;
+                }
+                _computeResults[CountName] = _countId; // so its component runs before this
+                counts[0] = FindMaximumCount(CountName);
+            }
+            else if (_wrangle != null)
+                counts[0] = FindElementCount();
+            else if (HasInput(CountName))
+>>>>>>> Stashed changes
                 ReadIntegers(CountName, counts);
             else
             {
                 // The longest list of starting values. Otherwise the longest list that is read
                 counts[0] = outputs.Select(p => ListLength(p.Name)).DefaultIfEmpty(0).Max();
                 if (counts[0] == 0 && (outputs.Count > 0 || _textureSize[0] == 0))
-                {
-                    counts[0] = _program.Parameters.Where(p => p.ValueType == ShaderValueType.StructuredBuffer)
-                        .Select(p => ListLength(p.Name)).DefaultIfEmpty(0).Max();
-                }
+                    counts[0] = LongestRead();
+                if (counts[0] == 0 && _program.HasSeveral)
+                    counts[0] = LargestFunctionCount();
                 if (counts[0] == 0 && _textureSize[0] > 0)
                 {
                     // Once for each pixel
@@ -591,23 +674,177 @@ namespace ghgl
             _counts = counts;
             if (counts.Any(c => c < 1))
                 return false;
-
-            _program.GetThreadGroupSize(out int x, out int y, out int z);
-            var sizes = new[] { x, y, z };
-            for (int i = 0; i < 3; i++)
+<<<<<<< Updated upstream
+=======
+            _maximumCount = 0;
+            if (_wrangle == null && TryGetCount(MaximumCountName, out _maximumCount) && _maximumCount < 1)
             {
-                long size = Math.Max(1, sizes[i]);
-                long groups = (counts[i] + size - 1) / size;
-                if (groups > MaxGroups)
+                AddProblem($"{MaximumCountName} needs to be at least 1");
+                return false;
+            }
+
+            return true;
+        }
+
+        // Longest list that is read. Counts from other components are also buffers, but not lists
+        int LongestRead()
+        {
+            return _program.Parameters.Where(p => p.ValueType == ShaderValueType.StructuredBuffer && p.Name != CountName &&
+                !_program.Functions.Any(f => f.ComputeFunction.Length > 0 && p.Name == CountPrefix + f.ComputeFunction))
+                .Select(p => ListLength(p.Name)).DefaultIfEmpty(0).Max();
+        }
+
+        // The most that a count from another component can be
+        int FindMaximumCount(string countName)
+        {
+            int rc = LongestRead();
+            if (rc == 0 && !TryGetCount(MaximumCountName, out rc))
+                AddProblem($"Add an input named {MaximumCountName} with the largest number that {countName} can be");
+            return rc;
+        }
+
+        // For buffers when only the functions have counts
+        int LargestFunctionCount()
+        {
+            long rc = 0;
+            foreach (var function in _program.Functions)
+            {
+                string name = CountPrefix + function.ComputeFunction;
+                if (!HasInput(name) || FindCountOutput(name) != null)
+                    continue;
+                var counts = new[] { 0, 1, 1 };
+                ReadIntegers(name, counts);
+                if (counts.All(c => c > 0))
+                    rc = Math.Max(rc, (long)counts[0] * counts[1] * counts[2]);
+            }
+            return (int)Math.Min(rc, int.MaxValue);
+        }
+
+        // Call this after everything that is written has a size
+        bool UpdateRuns()
+        {
+            _runs.Clear();
+            _runs.AddRange(_program.Functions.Select(f => new FunctionRun(f)));
+            bool rc = true;
+            foreach (var run in _runs)
+            {
+                run.Counts = _counts;
+                run.CountId = _countId;
+                run.CountInput = CountName;
+                if (_wrangle != null)
                 {
-                    AddProblem($"{CountName} is too large. The most for this shader is {MaxGroups * size}. Use larger values for [numthreads] to increase that");
-                    return false;
+                    int rows = (_counts[0] - 1) / WrangleSource.RowSize + 1;
+                    run.GroupCounts[0] = rows > 1 ? MaxGroups : (_counts[0] - 1) / WrangleSource.GroupSize + 1;
+                    run.GroupCounts[1] = rows;
+                    run.GroupCounts[2] = 1;
+                    continue;
                 }
-                _groupCounts[i] = (int)groups;
+                rc = (!_program.HasSeveral || UpdateFunctionInputs(run)) && UpdateGroups(run) && rc;
+            }
+            return rc;
+        }
+
+        // Only when there are several functions
+        bool UpdateFunctionInputs(FunctionRun run)
+        {
+            var written = run.Program.Parameters.Where(IsOutput).ToList();
+            if (written.Count == 0)
+            {
+                AddProblem($"'{run.Name}' does not write anything. A compute function needs a RWStructuredBuffer, RWTexture2D or RWTexture3D to write to");
+                return false;
+            }
+>>>>>>> Stashed changes
+
+            if (TryGetCount(RepeatPrefix + run.Name, out int repeat))
+                run.RepeatCount = repeat; // can be 0 to leave it out
+
+            string countName = CountPrefix + run.Name;
+            if (HasInput(countName))
+            {
+                run.CountInput = countName;
+                run.CountId = FindCountOutput(countName);
+                run.Counts = new[] { 0, 1, 1 };
+                if (run.CountId != null)
+                {
+                    _computeResults[countName] = run.CountId; // so its component runs before this
+                    run.Counts[0] = FindMaximumCount(countName);
+                    return run.Counts[0] > 0;
+                }
+                ReadIntegers(countName, run.Counts);
+                if (run.Counts.All(c => c > 0))
+                    return true;
+                AddProblem($"{countName} needs to be at least 1. Use 0 for {RepeatPrefix}{run.Name} to leave the function out");
+                return false;
+            }
+
+            written.RemoveAll(p => p.Name == CounterName);
+            if (written.Count > 0 && written.All(IsWrittenTexture))
+            {
+                // Once for each pixel, because _count is usually for the buffers of the other functions
+                var texture = (TextureOutput)_outputs[written[0].Name];
+                run.Counts = new[] { texture.Width, texture.Height, Math.Max(1, texture.Depth) };
+                run.CountId = null;
             }
             return true;
         }
 
+        bool UpdateGroups(FunctionRun run)
+        {
+            run.Program.GetThreadGroupSize(out int x, out int y, out int z);
+            var sizes = new[] { x, y, z };
+            for (int i = 0; i < 3; i++)
+            {
+                long size = Math.Max(1, sizes[i]);
+                long groups = (run.Counts[i] + size - 1) / size;
+                if (groups > MaxGroups)
+                {
+                    string shader = run.Name.Length > 0 ? $"'{run.Name}'" : "this shader";
+                    AddProblem($"{run.CountInput} is too large. The most for {shader} is {MaxGroups * size}. Use larger values for [numthreads] to increase that");
+                    return false;
+                }
+                run.GroupCounts[i] = (int)groups;
+            }
+            return true;
+        }
+
+<<<<<<< Updated upstream
+=======
+        // Find inputs for a function that is not in the code, for example after it was renamed
+        void CheckFunctionInputs()
+        {
+            if (_wrangle != null)
+                return;
+            foreach (string input in _inputs.Keys)
+            {
+                string prefix = new[] { RepeatPrefix, CountPrefix }.FirstOrDefault(p => input.StartsWith(p, StringComparison.Ordinal));
+                if (prefix == null || _program.Parameters.Any(p => p.Name == input))
+                    continue;
+                string function = input.Substring(prefix.Length);
+                if (!_program.HasSeveral)
+                    AddProblem($"{input} is only used when the code has several compute functions. Use {(prefix == RepeatPrefix ? IterationsName : CountName)} instead");
+                else if (!_program.Functions.Any(f => f.ComputeFunction == function))
+                    AddProblem($"There is no compute function named '{function}' for the input {input}. The functions are {string.Join(", ", _program.Functions.Select(f => f.ComputeFunction))}");
+            }
+        }
+
+        // The longest list for a wrangle. Lists that are used as a whole only count when there is nothing else
+        int FindElementCount()
+        {
+            if (HasInput(CountName))
+            {
+                var count = new int[1];
+                ReadIntegers(CountName, count);
+                if (count[0] < 1)
+                    AddProblem($"{CountName} needs to be at least 1");
+                return count[0];
+            }
+            int Longest(WrangleParameterKind kind) => _wrangle.Parameters.Where(p => p.IsInput && p.Kind == kind)
+                .Select(p => ListLength(p.Name)).DefaultIfEmpty(0).Max();
+            int rc = Longest(WrangleParameterKind.Element);
+            return Math.Max(1, rc > 0 ? rc : Longest(WrangleParameterKind.Buffer));
+        }
+
+>>>>>>> Stashed changes
         void ReadIntegers(string name, int[] values)
         {
             var goo = _inputs[name];
@@ -622,8 +859,12 @@ namespace ghgl
         // RhinoCommon only has the type of the elements for buffers, so find RWTexture2D<float> in the code
         bool HasOneFloat(string name)
         {
+<<<<<<< Updated upstream
             string code = Regex.Replace(_program.Source, @"//[^\n]*|/\*.*?\*/", " ", RegexOptions.Singleline);
             return Regex.IsMatch(code, $@"\bRWTexture2D\s*<\s*float\s*>\s*(\w+\s*,\s*)*{Regex.Escape(name)}\b");
+=======
+            return Regex.IsMatch(ComputeProgram.RemoveComments(_program.Source), $@"\bRWTexture[23]D\s*<\s*float\s*>\s*(\w+\s*,\s*)*{Regex.Escape(name)}\b");
+>>>>>>> Stashed changes
         }
 
         // Get the images for inputs with the same name as a texture that is written
@@ -838,7 +1079,9 @@ namespace ghgl
                         $"'{name}' needs a RWStructuredBuffer named '{outputName}' with the same type");
                     return false;
                 }
-                if (output.Previous == null)
+                // One is enough when they are always used by different functions
+                if (output.Previous == null && (outputName == CounterName ||
+                    _program.Functions.Any(f => f.Parameters.Any(p => p.Name == name) && f.Parameters.Any(p => p.Name == outputName))))
                 {
                     output.AddPrevious();
                     _restart = true;
@@ -847,7 +1090,12 @@ namespace ghgl
             }
 
             // Run sets the values of these
+<<<<<<< Updated upstream
             if (name == CountName || name == StepName || name == TextureSizeName)
+=======
+            if (name == CountName || name == StepName || name == TextureSizeName || (name == MaximumCountName && _maximumCount > 0) ||
+                (name == RepeatName && !HasInput(name)))
+>>>>>>> Stashed changes
             {
                 if (SlangBuiltIn.FindComputeUniform(name).IsDeclaredAs(parameter))
                     return true;
@@ -911,8 +1159,18 @@ namespace ghgl
             }
 
             // Wait for the results that this reads. Their component reports why there are none
+<<<<<<< Updated upstream
             if (!SetComputeResults(_compute, _program, out string error))
                 return error;
+=======
+            if (!SetComputeResults(_compute, _program.Parameters, out string error))
+                return error;
+            foreach (var run in _runs)
+            {
+                if (run.CountId != null && FindCountBuffer(run.CountInput, run.CountId, out error) == null)
+                    return error;
+            }
+>>>>>>> Stashed changes
 
             if (restart)
             {
@@ -930,9 +1188,6 @@ namespace ghgl
             {
                 switch (parameter.Name)
                 {
-                    case CountName:
-                        SetCount(parameter);
-                        break;
                     case TextureSizeName:
                         _compute.SetUniformArray(TextureSizeName, 2, _textureSize);
                         break;
@@ -957,6 +1212,7 @@ namespace ghgl
             _lastRunTime = now;
             if (display != null)
                 _lastDrawTime = now;
+<<<<<<< Updated upstream
             bool success = display != null ?
                 _compute.Dispatch(display, _program, _groupCounts[0], _groupCounts[1], _groupCounts[2], out error) :
                 _compute.Dispatch(technology, _program, _groupCounts[0], _groupCounts[1], _groupCounts[2], out error);
@@ -965,6 +1221,20 @@ namespace ghgl
                 _restart = true; // do not continue with results that were not calculated
                 _step = 0;
                 return error;
+=======
+            var iterationCount = new[] { 1 };
+            if (HasInput(IterationsName))
+                ReadIntegers(IterationsName, iterationCount);
+            _runsSinceWaiting = 0;
+            for (int i = 1; i <= Math.Max(1, iterationCount[0]); i++)
+            {
+                if (!RunStep(display, technology, out error))
+                {
+                    _restart = true; // do not continue with results that were not calculated
+                    _step = 0;
+                    return error;
+                }
+>>>>>>> Stashed changes
             }
             _step++;
             _version++;
@@ -973,22 +1243,132 @@ namespace ghgl
             return null;
         }
 
+<<<<<<< Updated upstream
+=======
+        // Every function once, or as often as its _repeat_ input says
+        bool RunStep(DisplayPipeline display, DisplayTechnology technology, out string error)
+        {
+            error = null;
+            if (_program.Parameters.Any(p => p.Name == StepName))
+                _compute.SetUniform(StepName, _step);
+            if (_wrangle == null && _outputs.TryGetValue(CounterName, out Output counter))
+            {
+                if (counter.Previous != null)
+                    counter.Switch();
+                ((ShaderBuffer)counter.Results).SetSize(sizeof(uint), 1); // fills it with 0
+            }
+
+            var builtGrids = new HashSet<string>();
+            foreach (var run in _runs)
+            {
+                var count = run.Program.Parameters.FirstOrDefault(p => p.Name == CountName);
+                if (count != null)
+                    SetCount(count, run.Counts);
+                bool usesRepeat = run.Uses(RepeatName) && !HasInput(RepeatName);
+                var newGrids = run.RepeatCount > 0 ? FindGrids(run.Program).Where(builtGrids.Add).ToList() : new List<string>();
+                for (int i = 0; i < run.RepeatCount; i++)
+                {
+                    if (WaitAndCheckCancel(out error))
+                        return false;
+                    if (usesRepeat)
+                        _compute.SetUniform(RepeatName, i);
+                    // Once in a step, because building them is a lot of work. This is done before SetVariables, which
+                    // switches the results with the ones that were written before
+                    if (i == 0 && newGrids.Count > 0 && !SetGrids(_compute, display, technology, FindPreviousPoints, newGrids, out error))
+                        return false;
+                    foreach (var output in _outputs)
+                    {
+                        output.Value.SetVariables(_compute, output.Key, run.Uses(output.Key), run.Uses(PreviousPrefix + output.Key),
+                            output.Key != CounterName || _wrangle != null);
+                        if (_step == 0 && output.Value is BufferOutput buffer && buffer.Upstream != null)
+                            _compute.SetBuffer(PreviousPrefix + output.Key, buffer.Upstream);
+                    }
+                    if (!RunFunction(run, display, technology, out error))
+                    {
+                        if (error != null && run.Name.Length > 0)
+                            error = $"{run.Name}: {error}";
+                        return false;
+                    }
+                }
+            }
+            _step++;
+            return true;
+        }
+
+        bool RunFunction(FunctionRun run, DisplayPipeline display, DisplayTechnology technology, out string error)
+        {
+            if (run.CountId != null)
+            {
+                var countBuffer = FindCountBuffer(run.CountInput, run.CountId, out error);
+                return countBuffer != null && (display != null ?
+                    _compute.DispatchThreads(display, run.Program, countBuffer, 0, run.Counts[0], out error) :
+                    _compute.DispatchThreads(technology, run.Program, countBuffer, 0, run.Counts[0], out error));
+            }
+            var groups = run.GroupCounts;
+            return display != null ?
+                _compute.Dispatch(display, run.Program, groups[0], groups[1], groups[2], out error) :
+                _compute.Dispatch(technology, run.Program, groups[0], groups[1], groups[2], out error);
+        }
+
+        /// <summary>Call before every run of a function</summary>
+        /// <returns>true if Esc is down</returns>
+        bool WaitAndCheckCancel(out string error)
+        {
+            error = null;
+            if (_runsSinceWaiting >= (_program.HasSeveral ? RunsBeforeWaitingForSeveral : RunsBeforeWaiting))
+            {
+                _runsSinceWaiting = 0;
+                WaitForGpu();
+                if (Grasshopper.Kernel.GH_Document.IsEscapeKeyDown())
+                {
+                    _isCanceled = true; // or the next frame starts again
+                    error = "Canceled. Recompute to start again";
+                    return true;
+                }
+            }
+            _runsSinceWaiting++;
+            return false;
+        }
+
+        // Read a result, which is only possible after it was calculated
+        void WaitForGpu()
+        {
+            if (!(_outputs.Values.FirstOrDefault(o => o is BufferOutput)?.Results is ShaderBuffer buffer))
+                return;
+            switch (buffer.ElementSize)
+            {
+                case 4: buffer.GetData(0, new float[1]); break;
+                case 8: buffer.GetData(0, new Point2f[1]); break;
+                case 12: buffer.GetData(0, new Point3f[1]); break;
+                case 16: buffer.GetData(0, new Vec4[1]); break;
+            }
+        }
+
+>>>>>>> Stashed changes
         // Without starting values every point is at the origin in the first step, and all of them
         // would be neighbors of each other. That can take long enough for the GPU to be reset.
         ShaderBuffer FindPreviousPoints(string name)
         {
             var output = (BufferOutput)_outputs[name];
+<<<<<<< Updated upstream
             return _step == 0 && output.Start == null ? null : (ShaderBuffer)output.Results;
+=======
+            if (_step == 0 && output.Upstream != null)
+                return output.Upstream;
+            return !output.IsWritten && output.Start == null && output.StartId == null ? null : (ShaderBuffer)output.Results;
+>>>>>>> Stashed changes
         }
 
-        void SetCount(ShaderParameter parameter)
+        void SetCount(ShaderParameter parameter, int[] counts)
         {
+            if (parameter.ValueType == ShaderValueType.StructuredBuffer)
+                return; // SetComputeResults did
             if (parameter.ValueType == ShaderValueType.Int2)
-                _compute.SetUniformArray(CountName, 2, new[] { _counts[0], _counts[1] });
+                _compute.SetUniformArray(CountName, 2, new[] { counts[0], counts[1] });
             else if (parameter.ValueType == ShaderValueType.Int3)
-                _compute.SetUniformArray(CountName, 3, _counts);
+                _compute.SetUniformArray(CountName, 3, counts);
             else
-                _compute.SetUniform(CountName, _counts[0] * _counts[1] * _counts[2]);
+                _compute.SetUniform(CountName, counts[0] * counts[1] * counts[2]);
         }
     }
 }

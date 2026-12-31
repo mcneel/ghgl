@@ -59,6 +59,20 @@ Slang samples are in `samples/slang`. These were made for Slang and are good one
 - `rain` - drops that land on a mesh, run down it and drip off. Uses a `Rhino::Mesh` input, and modules from Rhino for
   noise and lighting
 - `flock` - birds that fly in flocks and get away from a hawk that can be dragged. Uses a `Rhino::NeighborGrid`
+<<<<<<< Updated upstream
+=======
+- `scatter` - grass on a mesh, but not where it is steep or near a point that can be dragged. The GPU finds the places
+  and counts them with `_counter`, which is connected to `_instanceCount`
+- `growth` - a solid that grows like a coral around a point that can be dragged. One GL Compute component writes a
+  `RWTexture3D`, and another one turns it into triangles and counts them for `_vertexCount`
+- `smoke` - smoke that rises from a point that can be dragged. A GL Compute component writes a `RWTexture3D`, and a GL
+  Shader follows rays through it. Uses `_depthBuffer` so other geometry can be in the smoke
+- `smoke_solver` - smoke in air that flows around a mesh. One GL Compute component with nine functions moves the air and
+  solves for the pressure. `_repeat_SolvePressure` sets how exact that is. Connect a closed mesh instead of the ball to
+  see the air flow around it. Needs a fast graphics card. Lower the numbers for `_textureSize` when it is slow
+- `cloth` - a cloth that falls on a ball that can be dragged. `_iterations` is the number of steps for each frame, and
+  `_repeat_HoldTogether` is how often the threads are corrected in each step
+>>>>>>> Stashed changes
 
 The rest are copies of definitions in `samples`, `docs` and `src/tests`.
 Most of them also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
@@ -198,6 +212,63 @@ These are different for textures:
   step while writing to `RWTexture2D<float4> image`
 - (0,0) is the lower left, like in other images
 
+<<<<<<< Updated upstream
+=======
+A `RWTexture3D` works the same way, for example for the distance to a surface at every location in a box:
+
+- `_textureSize` needs three numbers, the width, height and depth. The most is 2048 in each direction, but memory runs
+  out before that. 256 in each direction is 128 megabytes with `float4`. `uniform int3 _textureSize` also works
+- It can not have a starting image. Write the starting values when `_step` is 0
+- `Texture3D` variables can only read the results of a GL Compute component. `Sample` repeats the texture, so the first
+  and last pixels blend at the edges of the box
+
+Some functions do not know how many results there will be, for example one that adds triangles to a list. Leave the count
+on the GPU:
+
+- Declare `RWStructuredBuffer<uint> _counter`. It is 0 at the start of every step, and becomes an output of the component
+
+  ```slang
+  uint first;
+  InterlockedAdd(_counter[0], 3, first);
+  if (first + 3 <= uint(_maximumCount))
+  {
+    vertices[first] = a;
+    vertices[first + 1] = b;
+    vertices[first + 2] = c;
+  }
+  ```
+- Add an input named `_maximumCount` with the number of results that there is space for, when that is not `_count`. Declare
+  `uniform int _maximumCount` to use it in the code
+- Connect the `_counter` output to `_vertexCount` or `_instanceCount` of a GL Shader to only draw what was added
+- Connect it to `_count` of another GL Compute to only run for what was added. That one has to declare
+  `StructuredBuffer<uint> _count` and check `if (id.x >= _count[0]) return;`
+- Both of these need to know the largest number that it can be. That is the length of the longest result that is connected to a
+  `StructuredBuffer`. Add an input named `_maximumCount` to use another number, for example when a shader draws six
+  vertices for each result
+- GL Read returns all of the space, and the ones that were not added are 0. Read `_counter` too and split the list there
+
+The code can have several functions that are marked with `[shader("compute")]`, for example to add forces, solve for the
+pressure and move the smoke. They run one after the other in every step, in the order that they are in the code. They
+share the variables, and each one gets what the ones before it wrote.
+
+- Add an input named `_repeat_` followed by the name of a function to run that one more than once in every step, for
+  example `_repeat_SolvePressure`. 0 leaves it out. `uniform int _repeat` is 0 the first time and 1 the second
+  time. `_iterations` repeats all of the functions, and `_step` counts that
+- Add an input named `_count_` followed by the name of a function to call it for another number than `_count`. This can also
+  be the `_counter` output of another GL Compute component. `uniform int _count` is the number for the function that
+  uses it
+- A function that only writes textures is called once for each pixel, unless it has its own count
+- `_previous_position` always has the newest results. A function that uses both `_previous_position` and `position` has to
+  write every element, because the two are switched before each time that it runs. A function that only
+  uses `position` changes the results in place
+- `_counter` is 0 at the start of every step, and all of the functions add to the same one. `_previous__counter` is from
+  the last step
+- A `RWStructuredBuffer`, `RWTexture2D<float>` or `RWTexture3D<float>` can be read while it is written, when no other
+  thread changes what is read. `_repeat` can choose which part to change. See `SolvePressure` in the `smoke_solver` sample
+  and `HoldTogether` in `cloth`
+- A `Rhino::NeighborGrid` is made once in every step, before the first function that uses it
+
+>>>>>>> Stashed changes
 Connect an output to a GL Read component to use the results in other Grasshopper components. It returns a
 point for each result, and lists with the first, second, third and fourth number (X, Y, Z and W). Pixels of a
 texture are in rows from left to right, starting with the bottom row.
@@ -209,6 +280,47 @@ texture are in rows from left to right, starting with the bottom row.
 - Code that uses values of a view, like `_worldToClip` or `_colorBuffer`, and code that reads images
   only runs while a view is drawn
 
+<<<<<<< Updated upstream
+=======
+#### Wrangles
+
+The GL Wrangle component only needs a function named `Main`. It runs once for each value in the lists that are
+connected, and the parameters of the function are the inputs and outputs of the component. The rest of the compute
+shader is made for you.
+
+```slang
+import Rhino.Noise;
+
+void Main(float3 position, out float3 moved, float size = 1.0)
+{
+  moved = position + Rhino::CurlNoise(position * 0.1) * size;
+}
+```
+
+- Use `float`, `int`, `uint`, vectors of these like `float3`, or `bool`. The last value of a shorter list is repeated
+- A default value makes an input optional
+- `out` is an output, `inout` is an input and an output with the same name, and a value that is returned is named `result`.
+  There can be 8 outputs
+- `StructuredBuffer<float3> points` is the whole list. `Rhino::Mesh`, `float3x3` and `float4x4` also work
+- `_index` is the number of the value and `_count` is how many there are. `_step`, `_time` and other uniforms from the
+  menu in the editor can also be parameters
+- `Rhino::NeighborGrid _neighbors_position` finds what is close to values of `position`. The component gets an input named
+  `_neighborRadius`, which can also be a parameter
+- `_count` sets the number of values when that is not the length of the longest list
+
+A component with an `inout` parameter has an input named `_iterations`. Each iteration continues with the results of the
+one before it. `StructuredBuffer<float3> _previous_position` has all values of `position` before the iteration. Results
+always start from the inputs, unless _Run_ is changed to _Every Frame_. Hold Esc to cancel.
+
+Connect the outputs to a GL Shader, GL Compute, GL Read or another GL Wrangle. Examples are in the right click menu.
+An input named `_iterations` also works for GL Compute.
+
+#### Tests
+
+`src/tests` has definitions to open after a change. `compute_functions` has panels with the right numbers next to the ones
+that were calculated.
+
+>>>>>>> Stashed changes
 #### Build and Publish
 
 - Until there is a RhinoCommon package for Rhino 9.4, a Debug build of Rhino is needed. See the comment in `src/ghgl.csproj`

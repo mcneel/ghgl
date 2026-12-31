@@ -95,18 +95,81 @@ namespace ghgl
             }
         }
 
+<<<<<<< Updated upstream
+=======
+        /// <summary>Input with the most results, vertices or instances, when a count comes from a GL Compute component</summary>
+        public const string MaximumCountName = "_maximumCount";
+
+        public static bool IsReadTexture(ShaderParameter parameter)
+        {
+            return parameter.ValueType == ShaderValueType.Texture2D || parameter.ValueType == ShaderValueType.Texture3D;
+        }
+
+        static string DescribeResults(IDisposable results)
+        {
+            return results is ShaderTexture texture ? (texture.Depth > 0 ? "RWTexture3D" : "RWTexture2D") : "RWStructuredBuffer";
+        }
+
+        /// <returns>id of the output that is connected to an input for a count, or null when that is a number. See ComputeOutput</returns>
+        protected string FindCountOutput(string name)
+        {
+            return HasInput(name) && ComputeOutput.IsOutput(_inputs[name][0], out string id) ? id : null;
+        }
+
+        /// <summary>Get the buffer with a count. The count is the first element, and is only known by the GPU</summary>
+        /// <param name="name">name of the input</param>
+        /// <param name="id">what FindCountOutput returned</param>
+        /// <param name="error">null when there are no results, because their component reports why</param>
+        /// <returns>null if there is no count</returns>
+        protected static ShaderBuffer FindCountBuffer(string name, string id, out string error)
+        {
+            error = null;
+            var results = ComputeOutput.FindResults(id);
+            if (results == null)
+                return null;
+            if (results is ShaderBuffer buffer && ComputeOutput.FindIteration(id).HasIntegers(ComputeOutput.FindName(id)))
+                return buffer;
+            error = $"{name} needs a number or a RWStructuredBuffer<uint> of a GL Compute component";
+            return null;
+        }
+
+        /// <summary>
+        /// The most that a count from the GPU can be. This is _maximumCount, or the longest result of
+        /// another component that the shader reads
+        /// </summary>
+        /// <returns>0 if that is not known</returns>
+        protected int FindMaximumCount(IReadOnlyList<ShaderParameter> parameters)
+        {
+            if (TryGetCount(MaximumCountName, out int count))
+                return count;
+            foreach (var parameter in parameters)
+            {
+                if (parameter.ValueType == ShaderValueType.StructuredBuffer && FindCountOutput(parameter.Name) != null)
+                    count = Math.Max(count, FindOutputLength(parameter.Name));
+            }
+            return count;
+        }
+
+        /// <returns>number of results that fit in the output that is connected to an input</returns>
+        int FindOutputLength(string name)
+        {
+            string id = FindCountOutput(name);
+            return ComputeOutput.FindIteration(id)?.FindElementCount(ComputeOutput.FindName(id)) ?? 0;
+        }
+
+>>>>>>> Stashed changes
         /// <summary>
         /// Set the variables that read the results of GL Compute components. This has to be done
         /// every time, because the results can move to another buffer or texture.
         /// </summary>
         /// <param name="values"></param>
-        /// <param name="program"></param>
+        /// <param name="parameters">variables of the shader</param>
         /// <param name="error">null when there are no results, because their component reports why</param>
         /// <returns>false if the shader can not be used</returns>
-        protected bool SetComputeResults(ShaderValues values, ShaderProgram program, out string error)
+        protected bool SetComputeResults(ShaderValues values, IReadOnlyList<ShaderParameter> parameters, out string error)
         {
             error = null;
-            foreach (var parameter in program.Parameters)
+            foreach (var parameter in parameters)
             {
                 if (!_computeResults.TryGetValue(parameter.Name, out string id))
                     continue;
@@ -138,13 +201,14 @@ namespace ghgl
         }
 
         // A struct is not in the list of parameters, only its members are. RhinoCommon does not have
-        // the name of the type, so these find the structs in the modules from Rhino
-        static readonly string[] _meshMembers = { "m_nodes", "m_vertices", "m_triangles", "m_vertexCount", "m_triangleCount" };
-        static readonly string[] _gridMembers = { "m_points", "m_cells", "m_cellSize", "m_cellMask" };
+        // the name of the type, so these find the structs in the modules from Rhino. Buffers are not
+        // in these, because compute functions only have the ones that they use
+        static readonly string[] _meshMembers = { "m_vertexCount", "m_triangleCount" };
+        static readonly string[] _gridMembers = { "m_cellSize", "m_cellMask" };
 
-        static List<string> FindStructs(ShaderProgram program, string[] members)
+        static List<string> FindStructs(IReadOnlyList<ShaderParameter> parameters, string[] members)
         {
-            var names = new HashSet<string>(program.Parameters.Select(p => p.Name));
+            var names = new HashSet<string>(parameters.Select(p => p.Name));
             string end = "." + members[0];
             return names.Where(n => n.EndsWith(end, StringComparison.Ordinal))
                 .Select(n => n.Substring(0, n.Length - end.Length))
@@ -162,9 +226,9 @@ namespace ghgl
         /// Get the meshes for the Rhino::Mesh variables of a shader. Call this before UpdateParameter,
         /// and SetMeshes after it.
         /// </summary>
-        protected void UpdateMeshes(ShaderProgram program)
+        protected void UpdateMeshes(IReadOnlyList<ShaderParameter> parameters)
         {
-            var names = FindStructs(program, _meshMembers);
+            var names = FindStructs(parameters, _meshMembers);
             foreach (string unused in _gpuMeshes.Keys.Except(names).ToList())
             {
                 _gpuMeshes[unused].Mesh.Dispose();
@@ -198,10 +262,10 @@ namespace ghgl
         /// Get the points for the Rhino::NeighborGrid variables of a shader. Call this before
         /// UpdateParameter. SetGrids makes the grids. _hasGrids is false if that is not possible.
         /// </summary>
-        protected void UpdateGrids(ShaderProgram program)
+        protected void UpdateGrids(IReadOnlyList<ShaderParameter> parameters)
         {
             _hasGrids = true;
-            var names = FindStructs(program, _gridMembers);
+            var names = FindStructs(parameters, _gridMembers);
             foreach (string unused in _grids.Keys.Except(names).ToList())
             {
                 _grids[unused].Dispose();
@@ -227,10 +291,21 @@ namespace ghgl
                 grid.ResultId = null;
                 grid.PointCount = 0;
 
+<<<<<<< Updated upstream
                 if (name.StartsWith(NeighborsPrefix, StringComparison.Ordinal))
                 {
                     string output = name.Substring(NeighborsPrefix.Length);
                     if (!program.Parameters.Any(p => p.Name == output && p.ValueType == ShaderValueType.RWStructuredBuffer &&
+=======
+                string inputName = name;
+                string output = name.StartsWith(NeighborsPrefix, StringComparison.Ordinal) ? name.Substring(NeighborsPrefix.Length) : null;
+                if (output != null && parameters.Any(p => p.Name == output && p.ValueType == ShaderValueType.StructuredBuffer))
+                    inputName = output; // the points are only read
+                else if (output != null)
+                {
+                    grid.IsOutput = true;
+                    if (!parameters.Any(p => p.Name == output && p.ValueType == ShaderValueType.RWStructuredBuffer &&
+>>>>>>> Stashed changes
                         (p.BufferElementType == ShaderValueType.Float3 || p.BufferElementType == ShaderValueType.Float4)))
                     {
                         AddProblem($"'{name}' needs a RWStructuredBuffer named '{output}' with float3 or float4 elements");
@@ -267,16 +342,19 @@ namespace ghgl
         /// <param name="display">null to run during a solution, without a view</param>
         /// <param name="technology"></param>
         /// <param name="findOutput">
-        /// Get the results of the previous step by name, or null when there are none. This can be null
+        /// Get the newest results by name, or null when there are none. This can be null
         /// for shaders that do not write results.
         /// </param>
+        /// <param name="names">the variables to do this for, or null for all of them</param>
         /// <param name="error">null when there are no results, because their component reports why</param>
         /// <returns>false if the shader can not be used</returns>
-        protected bool SetGrids(ShaderValues values, DisplayPipeline display, DisplayTechnology technology, Func<string, ShaderBuffer> findOutput, out string error)
+        protected bool SetGrids(ShaderValues values, DisplayPipeline display, DisplayTechnology technology, Func<string, ShaderBuffer> findOutput, ICollection<string> names, out string error)
         {
             error = null;
             foreach (var item in _grids)
             {
+                if (names != null && !names.Contains(item.Key))
+                    continue;
                 var grid = item.Value;
                 var points = grid.Points;
                 int count = grid.PointCount;
@@ -321,6 +399,13 @@ namespace ghgl
                 grid.Grid.SetValues(values, item.Key);
             }
             return true;
+        }
+
+        /// <returns>names of the Rhino::NeighborGrid variables that a function uses</returns>
+        protected IEnumerable<string> FindGrids(ShaderProgram function)
+        {
+            return function.Parameters.Where(p => p.ValueType == ShaderValueType.StructuredBuffer).Select(p => FindStruct(p.Name))
+                .Where(n => n != null && _grids.ContainsKey(n)).Distinct();
         }
 
         /// <summary>Set the Rhino::Mesh variables of a shader</summary>

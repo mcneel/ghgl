@@ -67,11 +67,11 @@ namespace ghgl.CodeEditor
                return Task.FromResult(items);
            if (ch == '.' || ch == ':')
                return Task.FromResult(Array.Empty<string>());
-           string word = WordAtPosition(code, position);
+           string word = IdentifierBefore(code, position);
            if (_slangKeywords == null)
            {
                string keywords = "import uniform struct float float2 float3 float4 float3x3 float4x4 int int2 int3 int4 " +
-                   "uint uint2 uint3 uint4 bool Texture2D SamplerState StructuredBuffer RWStructuredBuffer RWTexture2D SV_DispatchThreadID numthreads SV_Position SV_Target " +
+                   "uint uint2 uint3 uint4 bool Texture2D SamplerState StructuredBuffer RWStructuredBuffer RWTexture2D Texture3D RWTexture3D InterlockedAdd SV_DispatchThreadID numthreads SV_Position SV_Target " +
                    "SV_VertexID SV_InstanceID SV_IsFrontFace mul normalize dot cross lerp saturate frac " +
                    "if else for return void nointerpolation discard const static";
                _slangKeywords = keywords.Split(' ');
@@ -86,7 +86,42 @@ namespace ghgl.CodeEditor
                names.Sort();
                _slangBuiltins = names.ToArray();
            }
-           return Task.FromResult(FindMatches(word, word.StartsWith("_") ? _slangBuiltins : _slangKeywords));
+           if (!word.StartsWith("_"))
+               return Task.FromResult(FindMatches(word, _slangKeywords));
+           return Task.FromResult(FindMatches(word, _slangBuiltins.Concat(ComputeNames(code)).Distinct().OrderBy(n => n).ToArray()));
+        }
+
+        static string IdentifierBefore(string code, int position)
+        {
+            if (code == null || position < 0 || position > code.Length)
+                return "";
+            int start = position;
+            while (start > 0 && (char.IsLetterOrDigit(code[start - 1]) || code[start - 1] == '_'))
+                start--;
+            return code.Substring(start, position - start);
+        }
+
+        /// <summary>Names that ghgl knows because of the variables and functions in the code of a GL Compute component</summary>
+        static IEnumerable<string> ComputeNames(string code)
+        {
+            code = ComputeProgram.RemoveComments(code);
+            foreach (Match match in Regex.Matches(code, @"\bRW(StructuredBuffer|Texture2D|Texture3D)\s*<\s*(\w+)\s*>\s*(\w+(?:\s*,\s*\w+)*)\s*;"))
+            {
+                foreach (string name in match.Groups[3].Value.Split(',').Select(n => n.Trim()))
+                {
+                    yield return ComputeIteration.PreviousPrefix + name;
+                    if (match.Groups[1].Value == "StructuredBuffer" && (match.Groups[2].Value == "float3" || match.Groups[2].Value == "float4"))
+                        yield return ShaderInputs.NeighborsPrefix + name;
+                }
+            }
+            var functions = Regex.Matches(code, @"\[\s*shader\s*\(\s*""compute""\s*\)\s*\]\s*(?:\[[^\]]*\]\s*)*void\s+(\w+)");
+            if (functions.Count < 2)
+                yield break;
+            foreach (Match match in functions)
+            {
+                yield return ComputeIteration.CountPrefix + match.Groups[1].Value;
+                yield return ComputeIteration.RepeatPrefix + match.Groups[1].Value;
+            }
         }
 
         /// <summary>
