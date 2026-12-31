@@ -389,7 +389,7 @@ namespace ghgl
                     grid.Technology = technology;
                     grid.Version = version;
                 }
-                grid.Grid.SetValues(values, item.Key);
+                values.SetNeighborGrid(item.Key, grid.Grid);
             }
             return true;
         }
@@ -405,7 +405,7 @@ namespace ghgl
         protected void SetMeshes(ShaderValues values)
         {
             foreach (var input in _gpuMeshes)
-                input.Value.Mesh.SetValues(values, input.Key);
+                values.SetGpuMesh(input.Key, input.Value.Mesh);
         }
 
         protected void DisposeMeshesAndGrids()
