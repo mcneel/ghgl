@@ -16,8 +16,8 @@ using Rhino.Geometry;
 namespace ghgl
 {
     /// <summary>
-    /// Runs a Slang compute function. There is an output for each RWStructuredBuffer in the code,
-    /// which can be connected to a StructuredBuffer of a GL Shader or another GL Compute component.
+    /// Runs a Slang compute function. There is an output for each RWStructuredBuffer and RWTexture2D in
+    /// the code, which can be connected to a StructuredBuffer or Texture2D of a GL Shader or another GL Compute component.
     /// It only runs while something that is drawn uses the results.
     /// </summary>
     [Guid("6B0E3C52-6C0B-4E0E-9D43-4B1D5F0A7C98")]
@@ -101,7 +101,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
         {
             param.Name = name;
             param.NickName = name;
-            param.Description = $"Results in {name}. Connect this to an input for a StructuredBuffer";
+            param.Description = $"Results in {name}. Connect this to an input of a GL Shader or GL Compute component that has the same type, or to GL Read";
         }
 
         public override bool Write(GH_IWriter writer)
@@ -179,7 +179,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
 
         bool HasRightOutputs()
         {
-            var names = Compute.OutputNames;
+            var names = Compute.Outputs.Select(p => p.Name).ToList();
             // Keep them when the code does not compile
             return names.Count == 0 || names.SequenceEqual(Params.Output.Select(p => p.NickName));
         }
@@ -188,7 +188,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
         {
             if (_activeEditor != null || HasRightOutputs())
                 return false;
-            var names = Compute.OutputNames;
+            var names = Compute.Outputs.Select(p => p.Name).ToList();
             var unused = Params.Output.Where(p => !names.Contains(p.NickName)).ToList();
             var outputs = new List<IGH_Param>();
             foreach (string name in names)
@@ -220,18 +220,18 @@ void computeMain(uint3 id : SV_DispatchThreadID)
         /// <summary>
         /// Find the GL Compute components that calculate something, and get them ready to run
         /// </summary>
-        /// <param name="display"></param>
+        /// <param name="technology"></param>
         /// <param name="bufferIds">the results that are used</param>
         /// <param name="components">they are added to this, in the order that they have to run</param>
-        internal static void Prepare(DisplayPipeline display, IEnumerable<string> bufferIds, List<GLComputeComponent> components)
+        internal static void Prepare(DisplayTechnology technology, IEnumerable<string> bufferIds, List<GLComputeComponent> components)
         {
             foreach (string id in bufferIds.ToList())
             {
                 var component = ComputeOutput.FindComponent(id);
                 if (component == null || components.Contains(component))
                     continue;
-                Prepare(display, component.Compute.InputBufferIds, components);
-                if (component.Compute.Prepare(display))
+                Prepare(technology, component.Compute.InputBufferIds, components);
+                if (component.Compute.Prepare(technology))
                     components.Add(component);
             }
         }
@@ -272,7 +272,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             tsi = new ToolStripMenuItem("Restart", null, (sender, e) =>
             {
                 Compute.Restart();
-                Rhino.RhinoDoc.ActiveDoc?.Views.Redraw();
+                ExpireSolution(true); // something can read the results
             });
             tsi.ToolTipText = $"Go back to the starting values. An input named {ComputeIteration.ResetName} does the same";
             menu.Items.Add(tsi);
@@ -288,7 +288,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
                 Compute.RunEveryFrame = everyFrame;
                 Compute.Restart();
                 OnPingDocument()?.Modified();
-                Rhino.RhinoDoc.ActiveDoc?.Views.Redraw();
+                ExpireSolution(true);
             });
             tsi.ToolTipText = description;
             tsi.Checked = Compute.RunEveryFrame == everyFrame;

@@ -35,12 +35,14 @@ namespace ghgl
             Shader = parent;
         }
 
-        /// <param name="message"></param>
-        /// <param name="lineNumber">starts at 1. 0 if the error is not about a specific line</param>
-        public CompileError(string message, int lineNumber)
+        /// <param name="diagnostic">can be about a module that the code imports</param>
+        public CompileError(Rhino.Display.ShaderDiagnostic diagnostic)
         {
-            LineNumber = lineNumber > 0 ? lineNumber : -1;
-            _message = message.Trim();
+            bool isModule = !string.IsNullOrEmpty(diagnostic.ModuleName);
+            LineNumber = !isModule && diagnostic.Line > 0 ? diagnostic.Line : -1;
+            _message = !isModule ? diagnostic.Message.Trim() : diagnostic.Line > 0 ?
+                $"{diagnostic.ModuleName} (line {diagnostic.Line}): {diagnostic.Message.Trim()}" :
+                $"{diagnostic.ModuleName}: {diagnostic.Message.Trim()}";
         }
 
         public int LineNumber { get; }

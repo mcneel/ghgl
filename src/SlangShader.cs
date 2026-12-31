@@ -101,7 +101,7 @@ namespace ghgl
                     "The code needs a function that is marked with [shader(\"compute\")]. Use a GL Shader component to draw" :
                     "This is a compute function. Use a GL Compute component to run it") };
             }
-            return Diagnostics.Where(d => d.IsError).Select(d => new CompileError(d.Message, d.Line)).ToArray();
+            return Diagnostics.Where(d => d.IsError).Select(d => new CompileError(d)).ToArray();
         }
 
         /// <summary>
@@ -112,7 +112,7 @@ namespace ghgl
         /// <summary>
         /// Results of GL Compute components that this shader reads. See ComputeOutput
         /// </summary>
-        public IEnumerable<string> ComputeBufferIds => _iterations.Take(_iterationCount).SelectMany(i => i.ComputeBufferIds);
+        public IEnumerable<string> ComputeResultIds => _iterations.Take(_iterationCount).SelectMany(i => i.ComputeResultIds);
 
         public bool IsAnimated => _program != null && _program.Parameters.Any(p => SlangBuiltIn.IsAnimated(p.Name));
 
@@ -245,6 +245,12 @@ namespace ghgl
 
         public void Dispose()
         {
+            ClearItems();
+            DisposeMeshesAndGrids();
+        }
+
+        void ClearItems()
+        {
             foreach (var item in _items)
                 item.Dispose();
             _items.Clear();
@@ -266,11 +272,13 @@ namespace ghgl
             if (!_changed && _program == program && _drawMode == drawMode)
                 return;
             if (_program != program)
-                Dispose(); // the names and types of everything can be different
+                ClearItems(); // the names and types of everything can be different
             _changed = false;
             _program = program;
             _drawMode = drawMode;
             ClearResults();
+            UpdateMeshes(program);
+            UpdateGrids(program);
 
             int count = _meshes?.Count ?? 1;
             while (_items.Count > count)
@@ -297,15 +305,11 @@ namespace ghgl
                 item.Draw.LineWidth = lineWidth;
                 item.Draw.DepthTesting = depthTesting;
                 item.Draw.DepthWriting = depthWriting;
-                foreach (var parameter in program.Parameters)
-                {
-                    if (!HasInput(parameter.Name))
-                        SlangBuiltIn.Set(item.Draw, parameter, display);
-                }
                 SetFrameTextures(item.Draw);
-                if (!SetComputeBuffers(item.Draw, program, out string bufferError))
+                if (!SetComputeResults(item.Draw, program, out string resultError) ||
+                    !SetGrids(item.Draw, display, display.Technology, null, out resultError))
                 {
-                    rc = bufferError ?? rc;
+                    rc = resultError ?? rc;
                     continue;
                 }
                 if (!item.Draw.Draw(display, program, out string error))
@@ -318,13 +322,14 @@ namespace ghgl
         {
             // Rhino can draw while an image is downloaded. Wait until everything is set
             item.CanDraw = false;
-            bool canDraw = UpdateGeometry(item, mesh);
+            bool canDraw = UpdateGeometry(item, mesh) && _hasGrids;
             // Look for problems with these even if there is nothing to draw
             foreach (var parameter in _program.Parameters)
             {
                 if (!UpdateParameter(item.Draw, item.Textures, parameter, itemIndex))
                     canDraw = false;
             }
+            SetMeshes(item.Draw);
 
             item.Draw.InstanceCount = TryGetCount(InstanceCountName, out int instances) ? instances : 1;
             item.CanDraw = canDraw;

@@ -1,8 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using Grasshopper.Kernel.Types;
 using Rhino.Display;
+using Rhino.Geometry;
 
 namespace ghgl
 {
@@ -61,10 +64,21 @@ namespace ghgl
             return TryParse(id, out _, out int iteration, out _) ? FindComponent(id)?.Compute.FindIteration(iteration) : null;
         }
 
-        /// <returns>null if it does not exist or could not be calculated</returns>
-        public static ShaderBuffer FindBuffer(string id)
+        /// <returns>ShaderBuffer or ShaderTexture. null if it does not exist or could not be calculated</returns>
+        public static IDisposable FindResults(string id)
         {
-            return TryParse(id, out _, out _, out string name) ? FindIteration(id)?.FindBuffer(name) : null;
+            return TryParse(id, out _, out _, out string name) ? FindIteration(id)?.FindResults(name) : null;
+        }
+
+        public static string FindName(string id) => TryParse(id, out _, out _, out string name) ? name : null;
+
+        /// <summary>Copy results to the CPU. See ComputeIteration.Read</summary>
+        public static double[] Read(string id, out int componentCount, out string error)
+        {
+            componentCount = 0;
+            error = "There are no results";
+            TryParse(id, out _, out _, out string name);
+            return FindIteration(id)?.Read(name, out componentCount, out error);
         }
     }
 
@@ -75,7 +89,7 @@ namespace ghgl
     static class ComputeFrames
     {
         // A simulation should not jump after it was hidden or Rhino was busy
-        const double MaxSeconds = 0.1;
+        public const double MaxSeconds = 0.1;
         static readonly HashSet<Guid> _viewports = new HashSet<Guid>();
         static DateTime _startTime;
 
@@ -123,15 +137,15 @@ namespace ghgl
         /// </summary>
         public bool RunEveryFrame { get; set; } = true;
 
-        /// <summary>Names of the results, in the order that they are declared. Empty when the code is not compiled</summary>
-        public IReadOnlyList<string> OutputNames
+        /// <summary>Variables that are written, in the order that they are declared. Empty when the code is not compiled</summary>
+        public IReadOnlyList<ShaderParameter> Outputs
         {
             get
             {
                 var program = _shader.Program;
                 if (program == null || !program.IsCompiled || !program.IsCompute)
-                    return Array.Empty<string>();
-                return program.Parameters.Where(p => p.ValueType == ShaderValueType.RWStructuredBuffer).Select(p => p.Name).ToList();
+                    return Array.Empty<ShaderParameter>();
+                return program.Parameters.Where(ComputeIteration.IsOutput).ToList();
             }
         }
 
@@ -181,14 +195,14 @@ namespace ghgl
         /// Get ready to run. FrameTextureIds is up to date after this.
         /// </summary>
         /// <returns>false if there is nothing that can be run</returns>
-        public bool Prepare(DisplayPipeline display)
+        public bool Prepare(DisplayTechnology technology)
         {
             // Solutions and the editor compile new code. See SlangShader.Prepare
             var program = _shader.Program;
             if (program == null)
                 return false;
             bool wasCompiled = program.IsCompiled;
-            if (!program.Compile(display.Technology))
+            if (!program.Compile(technology))
             {
                 if (wasCompiled)
                     ReportError(program.Diagnostics.FirstOrDefault(d => d.IsError)?.ToString());
@@ -215,10 +229,23 @@ namespace ghgl
         {
             foreach (var iteration in _iterations)
             {
-                string error = iteration.Run(display, RunEveryFrame);
+                string error = iteration.Run(display, display.Technology, RunEveryFrame);
                 if (error != null)
                     ReportError(error);
             }
+        }
+
+        /// <summary>
+        /// Calculate results during a solution if they are missing or out of date. Call Prepare
+        /// first, and run the components that this one depends on first.
+        /// </summary>
+        /// <returns>reason that it could not run, or null</returns>
+        public string RunWithoutView(DisplayTechnology technology)
+        {
+            string rc = null;
+            foreach (var iteration in _iterations)
+                rc = iteration.Run(null, technology, RunEveryFrame) ?? rc;
+            return rc;
         }
 
         void ReportError(string error)
@@ -245,34 +272,53 @@ namespace ghgl
     {
         /// <summary>Input that sets how many times the function is called, and the size of the results. One to three numbers</summary>
         public const string CountName = "_count";
+        /// <summary>Input with the width and height of textures that are written, when that is not _count</summary>
+        public const string TextureSizeName = "_textureSize";
         /// <summary>Input that goes back to the starting values, and stays there while it is true</summary>
         public const string ResetName = "_reset";
         /// <summary>Uniform with the number of times that this ran since the start</summary>
         public const string StepName = "_step";
         /// <summary>
-        /// Start of the name of a StructuredBuffer that has the results of the previous step. For
-        /// example _previous_position for a RWStructuredBuffer named position.
+        /// Start of the name of a StructuredBuffer or Texture2D that has the results of the previous
+        /// step. For example _previous_position for a RWStructuredBuffer named position.
         /// </summary>
         public const string PreviousPrefix = "_previous_";
         const string TimeDeltaName = "_timeDelta";
         const int MaxGroups = 65535;
 
-        class Output : IDisposable
-        {
-            public int ElementSize;
-            public int ElementCount;
-            public Array Start; // null for zeros
-            public ShaderBuffer Results = new ShaderBuffer();
-            public ShaderBuffer Previous; // null when the shader does not use it
+        const int MaxTextureSize = 16384;
 
-            public bool SetStart()
+        /// <summary>Something that the compute function writes</summary>
+        abstract class Output : IDisposable
+        {
+            /// <summary>ShaderBuffer or ShaderTexture</summary>
+            public IDisposable Results { get; private set; }
+            /// <summary>null when the shader does not use it</summary>
+            public IDisposable Previous { get; private set; }
+
+            protected Output()
             {
-                return SetStart(Results) && (Previous == null || SetStart(Previous));
+                Results = Create();
             }
 
-            bool SetStart(ShaderBuffer buffer)
+            protected abstract IDisposable Create();
+            protected abstract bool SetStart(IDisposable results);
+            protected abstract void SetVariable(GpuCompute compute, string name, IDisposable results);
+
+            public void AddPrevious() => Previous = Create();
+
+            public bool SetStart() => SetStart(Results) && (Previous == null || SetStart(Previous));
+
+            /// <summary>Set the variables for the next step</summary>
+            public void SetVariables(GpuCompute compute, string name)
             {
-                return Start == null ? buffer.SetSize(ElementSize, ElementCount) : SetElements(buffer, Start);
+                if (Previous != null)
+                {
+                    // Read what was written the last time
+                    (Results, Previous) = (Previous, Results);
+                    SetVariable(compute, PreviousPrefix + name, Previous);
+                }
+                SetVariable(compute, name, Results);
             }
 
             public void Dispose()
@@ -282,10 +328,52 @@ namespace ghgl
             }
         }
 
+        class BufferOutput : Output
+        {
+            public int ElementSize;
+            public int ElementCount;
+            public Array Start; // null for zeros
+
+            protected override IDisposable Create() => new ShaderBuffer();
+
+            protected override bool SetStart(IDisposable results)
+            {
+                var buffer = (ShaderBuffer)results;
+                return Start == null ? buffer.SetSize(ElementSize, ElementCount) : SetElements(buffer, Start);
+            }
+
+            protected override void SetVariable(GpuCompute compute, string name, IDisposable results) => compute.SetBuffer(name, (ShaderBuffer)results);
+        }
+
+        class TextureOutput : Output
+        {
+            public ShaderTextureFormat Format;
+            public int Width;
+            public int Height;
+            public byte[] Start; // null for zeros
+            public object StartKey; // different when the image is different
+
+            protected override IDisposable Create() => new ShaderTexture();
+
+            protected override bool SetStart(IDisposable results)
+            {
+                var texture = (ShaderTexture)results;
+                return Start == null ? texture.SetSize(Format, Width, Height) : texture.SetData(Format, Width, Height, Start);
+            }
+
+            protected override void SetVariable(GpuCompute compute, string name, IDisposable results) => compute.SetTexture(name, (ShaderTexture)results);
+        }
+
+        public static bool IsOutput(ShaderParameter parameter)
+        {
+            return parameter.ValueType == ShaderValueType.RWStructuredBuffer || parameter.ValueType == ShaderValueType.RWTexture2D;
+        }
+
         readonly Dictionary<string, Output> _outputs = new Dictionary<string, Output>();
         readonly Dictionary<string, object> _textures = new Dictionary<string, object>();
         readonly int[] _groupCounts = new int[3];
         int[] _counts = { 0, 0, 0 };
+        int[] _textureSize = { 0, 0 };
         GpuCompute _compute;
         ShaderProgram _program; // what _outputs were made for
         DisplayTechnology _technology = DisplayTechnology.None; // what has the results
@@ -296,6 +384,8 @@ namespace ghgl
         bool _dataChanged = true; // the results are for other inputs
         int _step;
         int _lastFrame = -1;
+        DateTime _lastRunTime;
+        DateTime _lastDrawTime; // last time that this ran for a view
         long _version;
         long _upstreamVersion;
 
@@ -310,18 +400,101 @@ namespace ghgl
 
         public void Restart() => _restart = true;
 
+        /// <summary>Changes every time that this runs</summary>
+        public long Version => _version;
+
         /// <returns>null if there is no result with this name, or it can not be calculated</returns>
-        public ShaderBuffer FindBuffer(string name)
+        public IDisposable FindResults(string name)
         {
             return _isValid && _step > 0 && _outputs.TryGetValue(name, out Output output) ? output.Results : null;
         }
 
+        /// <summary>
+        /// Copy results to the CPU. This waits for the GPU to finish.
+        /// </summary>
+        /// <param name="name">name of the RWStructuredBuffer</param>
+        /// <param name="componentCount">numbers in each result, from 1 to 4</param>
+        /// <param name="error"></param>
+        /// <returns>all numbers of the first result, then the second one and so on. null on failure</returns>
+        public double[] Read(string name, out int componentCount, out string error)
+        {
+            componentCount = 0;
+            error = null;
+            var results = FindResults(name);
+            if (results == null)
+            {
+                error = $"There are no results for '{name}'";
+                return null;
+            }
+            if (results is ShaderTexture texture)
+                return Read(texture, out componentCount, out error);
+            var buffer = (ShaderBuffer)results;
+            var type = _program.Parameters.First(p => p.Name == name).BufferElementType;
+            if (!TryGetComponents(type, out bool isFloat, out componentCount) || componentCount > 4)
+            {
+                error = $"The elements of '{name}' need to be float, int, uint or vectors of them to read them";
+                return null;
+            }
+            switch (componentCount)
+            {
+                case 1: return Read<float>(buffer, type, isFloat, out error);
+                case 2: return Read<Point2f>(buffer, type, isFloat, out error);
+                case 3: return Read<Point3f>(buffer, type, isFloat, out error);
+                default: return Read<Vec4>(buffer, type, isFloat, out error);
+            }
+        }
+
+        // Starts with y = 0, and x changes first
+        static double[] Read(ShaderTexture texture, out int componentCount, out string error)
+        {
+            componentCount = texture.Format == ShaderTextureFormat.R32Float ? 1 : 4;
+            var bytes = new byte[texture.Width * texture.Height * ShaderTexture.BytesPerPixel(texture.Format)];
+            if (!texture.GetData(bytes, out error))
+                return null;
+            return componentCount == 1 ? ToDoubles<byte, float>(bytes, v => v) : ToDoubles<byte, Half>(bytes, v => (double)v);
+        }
+
+        // T only needs to have the right size
+        static double[] Read<T>(ShaderBuffer buffer, ShaderValueType type, bool isFloat, out string error) where T : unmanaged
+        {
+            var elements = new T[buffer.ElementCount];
+            if (!buffer.GetData(0, elements, out error))
+                return null;
+            if (isFloat)
+                return ToDoubles<T, float>(elements, v => v);
+            if (type >= ShaderValueType.UInt && type <= ShaderValueType.UInt4)
+                return ToDoubles<T, uint>(elements, v => v);
+            return ToDoubles<T, int>(elements, v => v);
+        }
+
+        static double[] ToDoubles<T, TValue>(T[] elements, Func<TValue, double> convert) where T : unmanaged where TValue : unmanaged
+        {
+            var values = MemoryMarshal.Cast<T, TValue>(elements.AsSpan());
+            var rc = new double[values.Length];
+            for (int i = 0; i < rc.Length; i++)
+                rc[i] = convert(values[i]);
+            return rc;
+        }
+
         int FindElementCount(string name)
         {
-            return _isValid && _outputs.TryGetValue(name, out Output output) ? output.ElementCount : 0;
+            return _isValid && _outputs.TryGetValue(name, out Output output) && output is BufferOutput buffer ? buffer.ElementCount : 0;
+        }
+
+        /// <returns>null if this does not write a texture with this name</returns>
+        int[] FindTextureSize(string name)
+        {
+            return _isValid && _outputs.TryGetValue(name, out Output output) && output is TextureOutput texture ?
+                new[] { texture.Width, texture.Height } : null;
         }
 
         public void Dispose()
+        {
+            Clear();
+            DisposeMeshesAndGrids();
+        }
+
+        void Clear()
         {
             foreach (var output in _outputs.Values)
                 output.Dispose();
@@ -359,63 +532,57 @@ namespace ghgl
             if (!_inputsChanged && _program == program)
                 return;
             if (_program != program)
-                Dispose(); // the names and types of everything can be different
+                Clear(); // the names and types of everything can be different
             _inputsChanged = false;
             _dataChanged = true;
             _program = program;
             _compute = _compute ?? new GpuCompute();
             ClearResults();
 
-            var outputs = program.Parameters.Where(p => p.ValueType == ShaderValueType.RWStructuredBuffer).ToList();
+            UpdateMeshes(program);
+            UpdateGrids(program);
+            var outputs = program.Parameters.Where(IsOutput).ToList();
             // Rhino can draw while an image is downloaded. Wait until everything is set
             _isValid = false;
             bool isValid = outputs.Count > 0;
             if (!isValid)
-                AddProblem("The code needs a RWStructuredBuffer to write results to");
-            isValid = UpdateCounts(outputs) && isValid;
-            foreach (var output in outputs)
-                isValid = UpdateOutput(output) && isValid;
-            foreach (var parameter in program.Parameters)
-            {
-                switch (parameter.ValueType)
-                {
-                    case ShaderValueType.RWStructuredBuffer:
-                        break;
-                    case ShaderValueType.RWTexture2D:
-                        AddProblem($"'{parameter.Name}' is a RWTexture2D, which can not be used yet. Write to a RWStructuredBuffer instead");
-                        isValid = false;
-                        break;
-                    default:
-                        isValid = UpdateVariable(parameter) && isValid;
-                        break;
-                }
-            }
-            _isValid = isValid;
+                AddProblem("The code needs a RWStructuredBuffer or a RWTexture2D to write results to");
+            var buffers = outputs.Where(p => p.ValueType == ShaderValueType.RWStructuredBuffer).ToList();
+            var textures = outputs.Where(p => p.ValueType == ShaderValueType.RWTexture2D).ToList();
+            isValid = UpdateStartImages(textures) && isValid;
+            isValid = UpdateTextureSize(textures) && isValid;
+            isValid = UpdateCounts(buffers) && isValid;
+            foreach (var buffer in buffers)
+                isValid = UpdateBuffer(buffer) && isValid;
+            foreach (var texture in textures)
+                isValid = UpdateTexture(texture) && isValid;
+            foreach (var parameter in program.Parameters.Where(p => !IsOutput(p)))
+                isValid = UpdateVariable(parameter) && isValid;
+            SetMeshes(_compute);
+            _isValid = isValid && _hasGrids;
         }
 
         bool UpdateCounts(List<ShaderParameter> outputs)
         {
             var counts = new[] { 0, 1, 1 };
             if (HasInput(CountName))
-            {
-                var goo = _inputs[CountName];
-                for (int i = 0; i < goo.Count && i < counts.Length; i++)
-                {
-                    var value = new float[1];
-                    if (!GooConverter.TryGetInt(goo[i], out counts[i]) && GooConverter.ToFloats(goo[i], value, 0, 1))
-                        counts[i] = (int)value[0];
-                }
-            }
+                ReadIntegers(CountName, counts);
             else
             {
                 // The longest list of starting values. Otherwise the longest list that is read
                 counts[0] = outputs.Select(p => ListLength(p.Name)).DefaultIfEmpty(0).Max();
-                if (counts[0] == 0)
+                if (counts[0] == 0 && (outputs.Count > 0 || _textureSize[0] == 0))
                 {
                     counts[0] = _program.Parameters.Where(p => p.ValueType == ShaderValueType.StructuredBuffer)
                         .Select(p => ListLength(p.Name)).DefaultIfEmpty(0).Max();
                 }
-                if (counts[0] == 0)
+                if (counts[0] == 0 && _textureSize[0] > 0)
+                {
+                    // Once for each pixel
+                    counts[0] = _textureSize[0];
+                    counts[1] = _textureSize[1];
+                }
+                if (counts[0] == 0 && outputs.Count > 0)
                     AddProblem($"Add an input named {CountName} with the number of results, or connect a list of starting values to an input with the name of a RWStructuredBuffer");
             }
 
@@ -441,20 +608,180 @@ namespace ghgl
             return true;
         }
 
+        void ReadIntegers(string name, int[] values)
+        {
+            var goo = _inputs[name];
+            for (int i = 0; i < goo.Count && i < values.Length; i++)
+            {
+                var value = new float[1];
+                if (!GooConverter.TryGetInt(goo[i], out values[i]) && GooConverter.ToFloats(goo[i], value, 0, 1))
+                    values[i] = (int)value[0];
+            }
+        }
+
+        // RhinoCommon only has the type of the elements for buffers, so find RWTexture2D<float> in the code
+        bool HasOneFloat(string name)
+        {
+            string code = Regex.Replace(_program.Source, @"//[^\n]*|/\*.*?\*/", " ", RegexOptions.Singleline);
+            return Regex.IsMatch(code, $@"\bRWTexture2D\s*<\s*float\s*>\s*(\w+\s*,\s*)*{Regex.Escape(name)}\b");
+        }
+
+        // Get the images for inputs with the same name as a texture that is written
+        bool UpdateStartImages(List<ShaderParameter> parameters)
+        {
+            bool rc = true;
+            foreach (var parameter in parameters)
+            {
+                string name = parameter.Name;
+                if (!_outputs.TryGetValue(name, out Output existing))
+                    _outputs[name] = existing = new TextureOutput();
+                var output = (TextureOutput)existing;
+                // Color images also use this because every graphics card can filter it, and results can be more than 1
+                output.Format = HasOneFloat(name) ? ShaderTextureFormat.R32Float : ShaderTextureFormat.RGBA16Float;
+                if (!HasInput(name))
+                {
+                    if (output.StartKey != null)
+                        _restart = true;
+                    output.Start = null;
+                    output.StartKey = null;
+                    continue;
+                }
+                var goo = _inputs[name][0];
+                if (ComputeOutput.IsOutput(goo, out _) || (goo != null && goo.CastTo(out string id) && FrameTextures.IsComponentOutput(id, out _)))
+                {
+                    AddProblem($"The starting image for '{name}' can not come from another component. Read that with a Texture2D instead");
+                    rc = false;
+                    continue;
+                }
+                var image = FindImage(name, goo, out object key, out bool dispose);
+                if (key != null && Equals(key, output.StartKey))
+                    continue;
+                output.Start = null;
+                output.StartKey = null;
+                var bitmap = image?.GetBitmap();
+                if (bitmap == null)
+                {
+                    AddProblem($"Could not get an image for '{name}'");
+                    rc = false;
+                    continue;
+                }
+                output.Start = GetPixels(bitmap, output.Format);
+                output.StartKey = key;
+                output.Width = bitmap.Width;
+                output.Height = bitmap.Height;
+                _restart = true;
+                if (dispose)
+                    bitmap.Dispose();
+            }
+            return rc;
+        }
+
+        // The bottom row is the first one, so texture coordinates are the same as for other images
+        static byte[] GetPixels(System.Drawing.Bitmap bitmap, ShaderTextureFormat format)
+        {
+            int width = bitmap.Width;
+            int height = bitmap.Height;
+            int components = format == ShaderTextureFormat.R32Float ? 1 : 4;
+            var rc = new byte[width * height * ShaderTexture.BytesPerPixel(format)];
+            var halfs = components == 4 ? MemoryMarshal.Cast<byte, Half>(rc.AsSpan()) : default;
+            var floats = components == 1 ? MemoryMarshal.Cast<byte, float>(rc.AsSpan()) : default;
+            var values = Enumerable.Range(0, 256).Select(i => (Half)(i / 255.0f)).ToArray();
+            var row = new byte[width * 4]; // blue, green, red, alpha
+            var bits = bitmap.LockBits(new System.Drawing.Rectangle(0, 0, width, height),
+                System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            for (int y = 0; y < height; y++)
+            {
+                Marshal.Copy(IntPtr.Add(bits.Scan0, (height - 1 - y) * bits.Stride), row, 0, row.Length);
+                for (int x = 0; x < width; x++)
+                {
+                    int pixel = y * width + x;
+                    if (components == 1)
+                        floats[pixel] = row[x * 4 + 2] / 255.0f;
+                    else
+                    {
+                        halfs[pixel * 4] = values[row[x * 4 + 2]];
+                        halfs[pixel * 4 + 1] = values[row[x * 4 + 1]];
+                        halfs[pixel * 4 + 2] = values[row[x * 4]];
+                        halfs[pixel * 4 + 3] = values[row[x * 4 + 3]];
+                    }
+                }
+            }
+            bitmap.UnlockBits(bits);
+            return rc;
+        }
+
+        // Textures that do not have a starting image all have the same size
+        bool UpdateTextureSize(List<ShaderParameter> parameters)
+        {
+            var size = new[] { 0, 0 };
+            if (parameters.Count > 0)
+            {
+                var start = parameters.Select(p => (TextureOutput)_outputs[p.Name]).FirstOrDefault(o => o.Start != null);
+                if (HasInput(TextureSizeName))
+                    ReadIntegers(TextureSizeName, size);
+                else if (start != null)
+                    size = new[] { start.Width, start.Height };
+                else if (HasInput(CountName) && _inputs[CountName].Count > 1)
+                    ReadIntegers(CountName, size);
+                else
+                    size = FindInputTextureSize() ?? size;
+                if (size[0] < 1 || size[1] < 1)
+                {
+                    AddProblem($"Add an input named {TextureSizeName} with two numbers, the width and height of the results in pixels");
+                    size = new[] { 0, 0 };
+                }
+                else if (Math.Max(size[0], size[1]) > MaxTextureSize)
+                {
+                    AddProblem($"{TextureSizeName} is too large. The most is {MaxTextureSize}");
+                    size = new[] { 0, 0 };
+                }
+            }
+            _textureSize = size;
+            return parameters.Count == 0 || size[0] > 0;
+        }
+
+        // Size of the first texture from another GL Compute component
+        int[] FindInputTextureSize()
+        {
+            foreach (var parameter in _program.Parameters.Where(p => p.ValueType == ShaderValueType.Texture2D))
+            {
+                if (HasInput(parameter.Name) && ComputeOutput.IsOutput(_inputs[parameter.Name][0], out string id))
+                {
+                    var size = ComputeOutput.FindIteration(id)?.FindTextureSize(ComputeOutput.FindName(id));
+                    if (size != null)
+                        return size;
+                }
+            }
+            return null;
+        }
+
+        bool UpdateTexture(ShaderParameter parameter)
+        {
+            var output = (TextureOutput)_outputs[parameter.Name];
+            if (output.Start != null) // keeps the size of its image
+                return Math.Max(output.Width, output.Height) <= MaxTextureSize;
+            if (output.Width != _textureSize[0] || output.Height != _textureSize[1])
+                _restart = true;
+            output.Width = _textureSize[0];
+            output.Height = _textureSize[1];
+            return output.Width > 0;
+        }
+
         int ListLength(string name)
         {
             if (!HasInput(name))
                 return 0;
             if (ComputeOutput.IsOutput(_inputs[name][0], out string id))
-                return ComputeOutput.FindIteration(id)?.FindElementCount(id.Substring(id.LastIndexOf(':') + 1)) ?? 0;
+                return ComputeOutput.FindIteration(id)?.FindElementCount(ComputeOutput.FindName(id)) ?? 0;
             return _inputs[name].Count;
         }
 
-        bool UpdateOutput(ShaderParameter parameter)
+        bool UpdateBuffer(ShaderParameter parameter)
         {
             string name = parameter.Name;
-            if (!_outputs.TryGetValue(name, out Output output))
-                _outputs[name] = output = new Output();
+            if (!_outputs.TryGetValue(name, out Output existing))
+                _outputs[name] = existing = new BufferOutput();
+            var output = (BufferOutput)existing;
 
             Array start = null;
             long count = (long)_counts[0] * _counts[1] * _counts[2];
@@ -499,24 +826,28 @@ namespace ghgl
         bool UpdateVariable(ShaderParameter parameter)
         {
             string name = parameter.Name;
-            if (parameter.ValueType == ShaderValueType.StructuredBuffer && name.StartsWith(PreviousPrefix, StringComparison.Ordinal))
+            bool isTexture = parameter.ValueType == ShaderValueType.Texture2D;
+            if ((isTexture || parameter.ValueType == ShaderValueType.StructuredBuffer) && name.StartsWith(PreviousPrefix, StringComparison.Ordinal))
             {
                 string outputName = name.Substring(PreviousPrefix.Length);
-                if (!_outputs.TryGetValue(outputName, out Output output) || output.ElementSize != parameter.BufferElementSize)
+                _outputs.TryGetValue(outputName, out Output output);
+                if (isTexture ? !(output is TextureOutput) : (output as BufferOutput)?.ElementSize != parameter.BufferElementSize)
                 {
-                    AddProblem($"'{name}' needs a RWStructuredBuffer named '{outputName}' with the same type");
+                    AddProblem(isTexture ?
+                        $"'{name}' needs a RWTexture2D named '{outputName}'" :
+                        $"'{name}' needs a RWStructuredBuffer named '{outputName}' with the same type");
                     return false;
                 }
                 if (output.Previous == null)
                 {
-                    output.Previous = new ShaderBuffer();
+                    output.AddPrevious();
                     _restart = true;
                 }
                 return true;
             }
 
             // Run sets the values of these
-            if (name == CountName || name == StepName)
+            if (name == CountName || name == StepName || name == TextureSizeName)
             {
                 if (SlangBuiltIn.FindComputeUniform(name).IsDeclaredAs(parameter))
                     return true;
@@ -532,22 +863,55 @@ namespace ghgl
             return rc;
         }
 
+        // Variables with a value that only exists while a view is drawn
+        string FindViewVariable()
+        {
+            foreach (var parameter in _program.Parameters)
+            {
+                string name = parameter.Name;
+                if (_computeResults.ContainsKey(name) || name.StartsWith(PreviousPrefix, StringComparison.Ordinal))
+                    continue;
+                if ((HasInput(name) && parameter.ValueType != ShaderValueType.Texture2D) || name == "_time" || name == TimeDeltaName || name == "_date")
+                    continue;
+                // Images and copies of the frame also need a view
+                if (parameter.IsBuiltIn || SlangBuiltIn.FindUniform(name) != null || parameter.ValueType == ShaderValueType.Texture2D)
+                    return name;
+            }
+            return null;
+        }
+
+        /// <param name="display">null to run during a solution, without a view</param>
+        /// <param name="technology"></param>
+        /// <param name="everyFrame"></param>
         /// <returns>reason that it could not run, or null</returns>
-        public string Run(DisplayPipeline display, bool everyFrame)
+        public string Run(DisplayPipeline display, DisplayTechnology technology, bool everyFrame)
         {
             if (!_isValid)
                 return null;
 
             // Results are not copied to another display technology
-            bool restart = _restart || _technology != display.Technology;
-            long upstreamVersion = _computeBuffers.Values.Sum(id => ComputeOutput.FindIteration(id)?._version ?? 0);
+            bool restart = _restart || _technology != technology;
+            long upstreamVersion = _computeResults.Values.Sum(id => ComputeOutput.FindIteration(id)?._version ?? 0);
             if (!everyFrame)
                 restart = restart || _dataChanged || upstreamVersion != _upstreamVersion;
-            if (!restart && (!everyFrame || _hold || _lastFrame == ComputeFrames.Number))
+            if (!restart && (!everyFrame || _hold))
                 return null;
+            var now = DateTime.UtcNow;
+            if (!restart && display != null && _lastFrame == ComputeFrames.Number)
+                return null;
+            // Drawing moves a simulation forward. When nothing draws it, every solution of the
+            // component does. _dataChanged makes that one step for everything that reads the results
+            if (!restart && display == null && (!_dataChanged || (now - _lastDrawTime).TotalSeconds < 1))
+                return null;
+            if (display == null)
+            {
+                string variable = FindViewVariable();
+                if (variable != null)
+                    return $"The code uses {variable}, so it can only run while a view is drawn. Connect the results to a GL Shader component, then recompute to read them";
+            }
 
             // Wait for the results that this reads. Their component reports why there are none
-            if (!SetComputeBuffers(_compute, _program, out string error))
+            if (!SetComputeResults(_compute, _program, out string error))
                 return error;
 
             if (restart)
@@ -555,11 +919,11 @@ namespace ghgl
                 foreach (var output in _outputs)
                 {
                     if (!output.Value.SetStart())
-                        return $"Could not create a buffer for '{output.Key}'";
+                        return $"Could not create the results for '{output.Key}'";
                 }
                 _step = 0;
                 _restart = false;
-                _technology = display.Technology;
+                _technology = technology;
             }
 
             foreach (var parameter in _program.Parameters)
@@ -569,34 +933,34 @@ namespace ghgl
                     case CountName:
                         SetCount(parameter);
                         break;
+                    case TextureSizeName:
+                        _compute.SetUniformArray(TextureSizeName, 2, _textureSize);
+                        break;
                     case StepName:
                         _compute.SetUniform(StepName, _step);
                         break;
                     case TimeDeltaName when !HasInput(TimeDeltaName):
-                        _compute.SetUniform(TimeDeltaName, _step == 0 ? 0.0 : ComputeFrames.Seconds);
-                        break;
-                    default:
-                        if (!HasInput(parameter.Name))
-                            SlangBuiltIn.Set(_compute, parameter, display);
+                        _compute.SetUniform(TimeDeltaName, _step == 0 ? 0.0 :
+                            display != null ? ComputeFrames.Seconds : Math.Min(ComputeFrames.MaxSeconds, (now - _lastRunTime).TotalSeconds));
                         break;
                 }
             }
-            SetFrameTextures(_compute);
+            if (display != null)
+                SetFrameTextures(_compute);
+            // Before SetVariables, which switches the results with the ones of the previous step
+            if (!SetGrids(_compute, display, technology, FindPreviousPoints, out error))
+                return error;
             foreach (var output in _outputs)
-            {
-                if (output.Value.Previous != null)
-                {
-                    // Read what was written the last time
-                    var results = output.Value.Results;
-                    output.Value.Results = output.Value.Previous;
-                    output.Value.Previous = results;
-                    _compute.SetBuffer(PreviousPrefix + output.Key, output.Value.Previous);
-                }
-                _compute.SetBuffer(output.Key, output.Value.Results);
-            }
+                output.Value.SetVariables(_compute, output.Key);
 
             _lastFrame = ComputeFrames.Number;
-            if (!_compute.Dispatch(display, _program, _groupCounts[0], _groupCounts[1], _groupCounts[2], out error))
+            _lastRunTime = now;
+            if (display != null)
+                _lastDrawTime = now;
+            bool success = display != null ?
+                _compute.Dispatch(display, _program, _groupCounts[0], _groupCounts[1], _groupCounts[2], out error) :
+                _compute.Dispatch(technology, _program, _groupCounts[0], _groupCounts[1], _groupCounts[2], out error);
+            if (!success)
             {
                 _restart = true; // do not continue with results that were not calculated
                 _step = 0;
@@ -607,6 +971,14 @@ namespace ghgl
             _upstreamVersion = upstreamVersion;
             _dataChanged = false;
             return null;
+        }
+
+        // Without starting values every point is at the origin in the first step, and all of them
+        // would be neighbors of each other. That can take long enough for the GPU to be reset.
+        ShaderBuffer FindPreviousPoints(string name)
+        {
+            var output = (BufferOutput)_outputs[name];
+            return _step == 0 && output.Start == null ? null : (ShaderBuffer)output.Results;
         }
 
         void SetCount(ShaderParameter parameter)
