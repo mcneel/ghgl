@@ -220,6 +220,13 @@ namespace ghgl
                 if (!isCompute)
                     edit.Items.Add(attributeBuiltinMenu);
                 edit.Items.Add(CreateImportMenu());
+                if (isCompute && !isWrangle)
+                {
+                    var insertFunction = new SimpleCommand("Insert Compute Function", () => ActiveEditorControl()?.InsertText(NewComputeFunction));
+                    insertFunction.ToolTip = $"The functions run in the order that they are in the code. Add an input named {ComputeIteration.RepeatPrefix} followed by the name of a function " +
+                        $"to run it more than once in every step, and {ComputeIteration.CountPrefix} followed by the name to use another number than {ComputeIteration.CountName}";
+                    edit.Items.Add(insertFunction);
+                }
                 Menu.Items.RemoveAt(2);
             }
             Resizable = true;
@@ -351,6 +358,13 @@ namespace ghgl
             var lines = (Rhino.Display.ShaderLibrary.GetRhinoModuleSource(name) ?? "").Split('\n').Select(l => l.Trim());
             return string.Join("\n", lines.Skip(1).TakeWhile(l => l.StartsWith("// ")).Select(l => l.Substring(3)));
         }
+
+        const string NewComputeFunction = @"[shader(""compute"")]
+[numthreads(64, 1, 1)]
+void NewFunction(uint3 id : SV_DispatchThreadID)
+{
+}
+";
 
         void AddSlangBuiltIns(ButtonMenuItem menu, System.Collections.Generic.IEnumerable<SlangBuiltIn> builtIns, Func<SlangBuiltIn, string> getText)
         {

@@ -59,6 +59,7 @@ namespace ghgl
             new SlangBuiltIn(ShaderInputs.MaximumCountName, ShaderValueType.Int, 0, "number of results that fit when the _maximumCount input is used"),
             new SlangBuiltIn(ComputeIteration.TextureSizeName, ShaderValueType.Int2, 0, "width and height of the textures that are written, in pixels. Can also be int3, with the depth of 3D textures"),
             new SlangBuiltIn(ComputeIteration.StepName, ShaderValueType.Int, 0, "number of times that this ran since the start. 0 is the first time"),
+            new SlangBuiltIn(ComputeIteration.RepeatName, ShaderValueType.Int, 0, "number of times that this function already ran in this step, for code with several functions and an input named _repeat_ followed by the name of the function"),
         };
 
         /// <summary>For the function of a GL Wrangle component. Other uniforms that Rhino sets also work there</summary>

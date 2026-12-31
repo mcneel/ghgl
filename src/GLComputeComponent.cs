@@ -16,7 +16,7 @@ using Rhino.Geometry;
 namespace ghgl
 {
     /// <summary>
-    /// Runs a Slang compute function. There is an output for each RWStructuredBuffer, RWTexture2D and
+    /// Runs Slang compute functions, in the order that they are in the code. There is an output for each RWStructuredBuffer, RWTexture2D and
     /// RWTexture3D in the code, which can be connected to a StructuredBuffer, Texture2D or Texture3D of a GL Shader or
     /// another GL Compute component.
     /// It only runs while something that is drawn uses the results.

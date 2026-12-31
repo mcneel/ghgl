@@ -65,6 +65,11 @@ Slang samples are in `samples/slang`. These were made for Slang and are good one
   `RWTexture3D`, and another one turns it into triangles and counts them for `_vertexCount`
 - `smoke` - smoke that rises from a point that can be dragged. A GL Compute component writes a `RWTexture3D`, and a GL
   Shader follows rays through it. Uses `_depthBuffer` so other geometry can be in the smoke
+- `smoke_solver` - smoke in air that flows around a mesh. One GL Compute component with nine functions moves the air and
+  solves for the pressure. `_repeat_SolvePressure` sets how exact that is. Connect a closed mesh instead of the ball to
+  see the air flow around it. Needs a fast graphics card. Lower the numbers for `_textureSize` when it is slow
+- `cloth` - a cloth that falls on a ball that can be dragged. `_iterations` is the number of steps for each frame, and
+  `_repeat_HoldTogether` is how often the threads are corrected in each step
 
 The rest are copies of definitions in `samples`, `docs` and `src/tests`.
 Most of them also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
@@ -237,6 +242,27 @@ on the GPU:
   vertices for each result
 - GL Read returns all of the space, and the ones that were not added are 0. Read `_counter` too and split the list there
 
+The code can have several functions that are marked with `[shader("compute")]`, for example to add forces, solve for the
+pressure and move the smoke. They run one after the other in every step, in the order that they are in the code. They
+share the variables, and each one gets what the ones before it wrote.
+
+- Add an input named `_repeat_` followed by the name of a function to run that one more than once in every step, for
+  example `_repeat_SolvePressure`. 0 leaves it out. `uniform int _repeat` is 0 the first time and 1 the second
+  time. `_iterations` repeats all of the functions, and `_step` counts that
+- Add an input named `_count_` followed by the name of a function to call it for another number than `_count`. This can also
+  be the `_counter` output of another GL Compute component. `uniform int _count` is the number for the function that
+  uses it
+- A function that only writes textures is called once for each pixel, unless it has its own count
+- `_previous_position` always has the newest results. A function that uses both `_previous_position` and `position` has to
+  write every element, because the two are switched before each time that it runs. A function that only
+  uses `position` changes the results in place
+- `_counter` is 0 at the start of every step, and all of the functions add to the same one. `_previous__counter` is from
+  the last step
+- A `RWStructuredBuffer`, `RWTexture2D<float>` or `RWTexture3D<float>` can be read while it is written, when no other
+  thread changes what is read. `_repeat` can choose which part to change. See `SolvePressure` in the `smoke_solver` sample
+  and `HoldTogether` in `cloth`
+- A `Rhino::NeighborGrid` is made once in every step, before the first function that uses it
+
 Connect an output to a GL Read component to use the results in other Grasshopper components. It returns a
 point for each result, and lists with the first, second, third and fourth number (X, Y, Z and W). Pixels of a
 texture are in rows from left to right, starting with the bottom row. A 3D texture has one slice after the other.
@@ -280,6 +306,11 @@ always start from the inputs, unless _Run_ is changed to _Every Frame_. Hold Esc
 
 Connect the outputs to a GL Shader, GL Compute, GL Read or another GL Wrangle. Examples are in the right click menu.
 An input named `_iterations` also works for GL Compute.
+
+#### Tests
+
+`src/tests` has definitions to open after a change. `compute_functions` has panels with the right numbers next to the ones
+that were calculated.
 
 #### Build and Publish
 

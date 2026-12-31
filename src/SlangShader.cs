@@ -27,7 +27,7 @@ namespace ghgl
     class SlangShader
     {
         string _code = "";
-        ShaderProgram _program;
+        ShaderProgram _program; // null for a GL Compute component
         readonly List<SlangIteration> _iterations = new List<SlangIteration>();
         int _iterationCount;
         string _lastDrawError;
@@ -45,6 +45,8 @@ namespace ghgl
                 Wrangle = null;
                 _program?.Dispose();
                 _program = null;
+                ComputeProgram?.Dispose();
+                ComputeProgram = null;
                 _lastDrawError = null;
             }
         }
@@ -83,12 +85,16 @@ namespace ghgl
                 if (Wrangle.Error != null)
                     return false;
             }
-            if (_program == null)
-                _program = new ShaderProgram(Wrangle?.ShaderCode ?? _code);
-            return _program.Compile(technology) && _program.IsCompute == IsCompute;
+            if (IsCompute)
+            {
+                ComputeProgram = ComputeProgram ?? new ComputeProgram(Wrangle?.ShaderCode ?? _code);
+                return ComputeProgram.Compile(technology) && ComputeProgram.IsCompute;
+            }
+            _program = _program ?? new ShaderProgram(_code);
+            return _program.Compile(technology) && !_program.IsCompute;
         }
 
-        /// <summary>true for a GL Compute component, which has a compute function instead of vertex and fragment functions</summary>
+        /// <summary>true for a GL Compute component, which has compute functions instead of vertex and fragment functions</summary>
         public bool IsCompute { get; set; }
 
         /// <summary>true for a GL Wrangle component. The code is only a function that a compute function calls</summary>
@@ -97,12 +103,12 @@ namespace ghgl
         /// <summary>What was found in the code of a GL Wrangle component. null when it has not been compiled</summary>
         public WrangleSource Wrangle { get; private set; }
 
-        /// <summary>null when the code has not been compiled</summary>
-        public ShaderProgram Program => _program;
+        /// <summary>null when the code has not been compiled, or this is not for a GL Compute component</summary>
+        public ComputeProgram ComputeProgram { get; private set; }
 
-        public bool NeedsCompile => _program == null;
+        public bool NeedsCompile => IsCompute ? ComputeProgram == null : _program == null;
 
-        public IReadOnlyList<ShaderDiagnostic> Diagnostics => _program?.Diagnostics ?? Array.Empty<ShaderDiagnostic>();
+        public IReadOnlyList<ShaderDiagnostic> Diagnostics => ComputeProgram?.Diagnostics ?? _program?.Diagnostics ?? Array.Empty<ShaderDiagnostic>();
 
         public CompileError[] CompileErrors()
         {
@@ -110,12 +116,12 @@ namespace ghgl
                 return new[] { new CompileError("The shader does not have any source code") };
             if (Wrangle?.Error != null)
                 return new[] { new CompileError(Wrangle.Error) };
-            if (_program != null && _program.IsCompiled && _program.IsCompute != IsCompute)
-            {
-                return new[] { new CompileError(IsCompute ?
-                    "The code needs a function that is marked with [shader(\"compute\")]. Use a GL Shader component to draw" :
-                    "This is a compute function. Use a GL Compute component to run it") };
-            }
+            if (ComputeProgram != null && ComputeProgram.IsCompiled && !ComputeProgram.IsCompute)
+                return new[] { new CompileError("The code needs a function that is marked with [shader(\"compute\")]. Use a GL Shader component to draw") };
+            if (_program != null && _program.IsCompiled && _program.IsCompute)
+                return new[] { new CompileError("This is a compute function. Use a GL Compute component to run it") };
+            if (ComputeProgram != null && Wrangle == null)
+                return ComputeProgram.Errors.ToArray();
             return Diagnostics.Where(d => d.IsError).Select(d => IsGenerated(d) ?
                 new CompileError($"In the parameters of {WrangleSource.FunctionName}. {d.Message.Trim()}") : new CompileError(d)).ToArray();
         }
@@ -299,8 +305,8 @@ namespace ghgl
             _program = program;
             _drawMode = drawMode;
             ClearResults();
-            UpdateMeshes(program);
-            UpdateGrids(program);
+            UpdateMeshes(program.Parameters);
+            UpdateGrids(program.Parameters);
             _vertexCountId = _meshes == null ? FindCountOutput(VertexCountName) : null;
             _instanceCountId = FindCountOutput(InstanceCountName);
             // So the components that count run before this
@@ -335,8 +341,8 @@ namespace ghgl
                 item.Draw.DepthTesting = depthTesting;
                 item.Draw.DepthWriting = depthWriting;
                 SetFrameTextures(item.Draw);
-                if (!SetComputeResults(item.Draw, program, out string resultError) || !SetCounts(item.Draw, out resultError) ||
-                    !SetGrids(item.Draw, display, display.Technology, null, out resultError))
+                if (!SetComputeResults(item.Draw, program.Parameters, out string resultError) || !SetCounts(item.Draw, out resultError) ||
+                    !SetGrids(item.Draw, display, display.Technology, null, null, out resultError))
                 {
                     rc = resultError ?? rc;
                     continue;
@@ -390,7 +396,7 @@ namespace ghgl
 
         int GetMaximumCount(string name)
         {
-            int rc = FindMaximumCount(_program);
+            int rc = FindMaximumCount(_program.Parameters);
             if (rc == 0)
                 AddProblem($"Add an input named {MaximumCountName} with the largest number that {name} can be");
             return rc;
