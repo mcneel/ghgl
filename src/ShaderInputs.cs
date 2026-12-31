@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using Grasshopper.Kernel.Types;
 using Rhino.Display;
@@ -17,10 +18,48 @@ namespace ghgl
         readonly List<string> _problems = new List<string>();
         /// <summary>Names of Texture2D variables, and the copy of the frame that each one reads</summary>
         protected readonly Dictionary<string, string> _frameTextures = new Dictionary<string, string>();
-        /// <summary>Names of StructuredBuffer variables, and the result of a GL Compute component that each one reads</summary>
-        protected readonly Dictionary<string, string> _computeBuffers = new Dictionary<string, string>();
+        /// <summary>Names of StructuredBuffer and Texture2D variables, and the result of a GL Compute component that each one reads</summary>
+        protected readonly Dictionary<string, string> _computeResults = new Dictionary<string, string>();
         protected Dictionary<string, List<IGH_Goo>> _inputs = new Dictionary<string, List<IGH_Goo>>();
         protected string _folder;
+        /// <summary>Names of Rhino::Mesh variables and what they are set to. These are kept because it takes time to make them</summary>
+        readonly Dictionary<string, MeshInput> _gpuMeshes = new Dictionary<string, MeshInput>();
+
+        /// <summary>Names of Rhino::NeighborGrid variables and where their points come from</summary>
+        readonly Dictionary<string, GridInput> _grids = new Dictionary<string, GridInput>();
+        double _neighborRadius;
+        /// <summary>false when a Rhino::NeighborGrid can not be made, and the shader can not be used</summary>
+        protected bool _hasGrids = true;
+
+        /// <summary>Input with the radius to find neighbors in, for every Rhino::NeighborGrid</summary>
+        public const string NeighborRadiusName = "_neighborRadius";
+        /// <summary>
+        /// Start of the name of a Rhino::NeighborGrid with what a compute function wrote in the
+        /// previous step. For example _neighbors_position for a RWStructuredBuffer named position.
+        /// </summary>
+        public const string NeighborsPrefix = "_neighbors_";
+
+        class GridInput : IDisposable
+        {
+            public readonly GpuNeighborGrid Grid = new GpuNeighborGrid();
+            public readonly ShaderBuffer Points = new ShaderBuffer(); // for a list of points
+            public int PointCount; // in Points
+            public string ResultId; // for the results of a GL Compute component. See ComputeOutput
+            public DisplayTechnology Technology = DisplayTechnology.None; // that it was built for, or None when it has to be built
+            public long Version; // of the results that it was built from
+
+            public void Dispose()
+            {
+                Grid.Dispose();
+                Points.Dispose();
+            }
+        }
+
+        class MeshInput
+        {
+            public readonly GpuMesh Mesh = new GpuMesh();
+            public List<object> Source = new List<object>(); // what the mesh was made from
+        }
 
         /// <param name="index">iteration of the component</param>
         protected ShaderInputs(int index)
@@ -33,14 +72,14 @@ namespace ghgl
 
         public IEnumerable<string> FrameTextureIds => _frameTextures.Values;
 
-        public IEnumerable<string> ComputeBufferIds => _computeBuffers.Values;
+        public IEnumerable<string> ComputeResultIds => _computeResults.Values;
 
         /// <summary>Call before UpdateParameter is called for every variable again</summary>
         protected void ClearResults()
         {
             _problems.Clear();
             _frameTextures.Clear();
-            _computeBuffers.Clear();
+            _computeResults.Clear();
         }
 
         /// <summary>Set the variables that read a copy of the frame. These are different in every frame</summary>
@@ -58,22 +97,36 @@ namespace ghgl
 
         /// <summary>
         /// Set the variables that read the results of GL Compute components. This has to be done
-        /// every time, because the results can move to another buffer.
+        /// every time, because the results can move to another buffer or texture.
         /// </summary>
         /// <param name="values"></param>
         /// <param name="program"></param>
         /// <param name="error">null when there are no results, because their component reports why</param>
         /// <returns>false if the shader can not be used</returns>
-        protected bool SetComputeBuffers(ShaderValues values, ShaderProgram program, out string error)
+        protected bool SetComputeResults(ShaderValues values, ShaderProgram program, out string error)
         {
             error = null;
             foreach (var parameter in program.Parameters)
             {
-                if (!_computeBuffers.TryGetValue(parameter.Name, out string id))
+                if (!_computeResults.TryGetValue(parameter.Name, out string id))
                     continue;
-                var buffer = ComputeOutput.FindBuffer(id);
-                if (buffer == null)
+                bool isTexture = parameter.ValueType == ShaderValueType.Texture2D;
+                var results = ComputeOutput.FindResults(id);
+                if (results == null)
                     return false;
+                if (isTexture != results is ShaderTexture)
+                {
+                    error = isTexture ?
+                        $"'{parameter.Name}' is a Texture2D, but the GL Compute component writes a RWStructuredBuffer. Declare it as a StructuredBuffer" :
+                        $"'{parameter.Name}' is a StructuredBuffer, but the GL Compute component writes a RWTexture2D. Declare it as a Texture2D";
+                    return false;
+                }
+                if (isTexture)
+                {
+                    values.SetTexture(parameter.Name, (ShaderTexture)results);
+                    continue;
+                }
+                var buffer = (ShaderBuffer)results;
                 if (buffer.ElementSize != parameter.BufferElementSize)
                 {
                     error = $"The elements of buffer '{parameter.Name}' have {parameter.BufferElementSize} bytes, but the GL Compute component writes elements with {buffer.ElementSize} bytes. Declare both with the same type";
@@ -82,6 +135,247 @@ namespace ghgl
                 values.SetBuffer(parameter.Name, buffer);
             }
             return true;
+        }
+
+        // A struct is not in the list of parameters, only its members are. RhinoCommon does not have
+        // the name of the type, so these find the structs in the modules from Rhino
+        static readonly string[] _meshMembers = { "m_nodes", "m_vertices", "m_triangles", "m_vertexCount", "m_triangleCount" };
+        static readonly string[] _gridMembers = { "m_points", "m_cells", "m_cellSize", "m_cellMask" };
+
+        static List<string> FindStructs(ShaderProgram program, string[] members)
+        {
+            var names = new HashSet<string>(program.Parameters.Select(p => p.Name));
+            string end = "." + members[0];
+            return names.Where(n => n.EndsWith(end, StringComparison.Ordinal))
+                .Select(n => n.Substring(0, n.Length - end.Length))
+                .Where(n => members.All(m => names.Contains($"{n}.{m}"))).ToList();
+        }
+
+        /// <returns>name of the struct that a parameter is a member of, or null</returns>
+        static string FindStruct(string name)
+        {
+            int dot = name.LastIndexOf('.');
+            return dot > 0 ? name.Substring(0, dot) : null;
+        }
+
+        /// <summary>
+        /// Get the meshes for the Rhino::Mesh variables of a shader. Call this before UpdateParameter,
+        /// and SetMeshes after it.
+        /// </summary>
+        protected void UpdateMeshes(ShaderProgram program)
+        {
+            var names = FindStructs(program, _meshMembers);
+            foreach (string unused in _gpuMeshes.Keys.Except(names).ToList())
+            {
+                _gpuMeshes[unused].Mesh.Dispose();
+                _gpuMeshes.Remove(unused);
+            }
+            foreach (string name in names)
+            {
+                if (!_gpuMeshes.TryGetValue(name, out MeshInput input))
+                    _gpuMeshes[name] = input = new MeshInput();
+                var goo = HasInput(name) ? _inputs[name].FindAll(g => g != null) : new List<IGH_Goo>();
+                if (goo.Count == 0)
+                    AddProblem($"There is no mesh for '{name}'");
+
+                var source = goo.ConvertAll(GetSource);
+                bool isSame = input.Mesh.TriangleCount > 0 && source.Count == input.Source.Count;
+                for (int i = 0; i < source.Count && isSame; i++)
+                    isSame = ReferenceEquals(source[i], input.Source[i]);
+                if (isSame)
+                    continue;
+
+                // Shaders do not find anything on an empty mesh
+                var mesh = JoinMeshes(name, goo);
+                input.Source = source;
+                if (!input.Mesh.SetMesh(mesh) && goo.Count > 0)
+                    AddProblem($"The mesh for '{name}' does not have any faces");
+            }
+
+        }
+
+        /// <summary>
+        /// Get the points for the Rhino::NeighborGrid variables of a shader. Call this before
+        /// UpdateParameter. SetGrids makes the grids. _hasGrids is false if that is not possible.
+        /// </summary>
+        protected void UpdateGrids(ShaderProgram program)
+        {
+            _hasGrids = true;
+            var names = FindStructs(program, _gridMembers);
+            foreach (string unused in _grids.Keys.Except(names).ToList())
+            {
+                _grids[unused].Dispose();
+                _grids.Remove(unused);
+            }
+            if (names.Count == 0)
+                return;
+
+            var radius = new float[1];
+            bool hasRadius = HasInput(NeighborRadiusName) && GooConverter.ToFloats(_inputs[NeighborRadiusName][0], radius, 0, 1);
+            _neighborRadius = radius[0];
+            if (!hasRadius || !(_neighborRadius > 0))
+            {
+                AddProblem($"Add an input named {NeighborRadiusName} with a number that is more than 0. Neighbors are found up to that distance");
+                _hasGrids = false;
+            }
+
+            foreach (string name in names)
+            {
+                if (!_grids.TryGetValue(name, out GridInput grid))
+                    _grids[name] = grid = new GridInput();
+                grid.Technology = DisplayTechnology.None;
+                grid.ResultId = null;
+                grid.PointCount = 0;
+
+                if (name.StartsWith(NeighborsPrefix, StringComparison.Ordinal))
+                {
+                    string output = name.Substring(NeighborsPrefix.Length);
+                    if (!program.Parameters.Any(p => p.Name == output && p.ValueType == ShaderValueType.RWStructuredBuffer &&
+                        (p.BufferElementType == ShaderValueType.Float3 || p.BufferElementType == ShaderValueType.Float4)))
+                    {
+                        AddProblem($"'{name}' needs a RWStructuredBuffer named '{output}' with float3 or float4 elements");
+                        _hasGrids = false;
+                    }
+                    continue;
+                }
+
+                if (!HasInput(name))
+                {
+                    AddProblem($"There are no points for '{name}'"); // nothing is found then
+                    continue;
+                }
+                var goo = _inputs[name];
+                if (ComputeOutput.IsOutput(goo[0], out string id))
+                {
+                    grid.ResultId = id;
+                    _computeResults[name] = id; // so the component runs before this
+                    continue;
+                }
+                var values = ToFloats(name, ShaderValueType.Float3, goo, goo.Count, 3);
+                var points = new Point3f[goo.Count];
+                for (int i = 0; i < points.Length; i++)
+                    points[i] = new Point3f(values[i * 3], values[i * 3 + 1], values[i * 3 + 2]);
+                if (grid.Points.SetData(points))
+                    grid.PointCount = points.Length;
+            }
+        }
+
+        /// <summary>
+        /// Make the grids for Rhino::NeighborGrid variables that are out of date, and set the variables.
+        /// </summary>
+        /// <param name="values">what to set them for</param>
+        /// <param name="display">null to run during a solution, without a view</param>
+        /// <param name="technology"></param>
+        /// <param name="findOutput">
+        /// Get the results of the previous step by name, or null when there are none. This can be null
+        /// for shaders that do not write results.
+        /// </param>
+        /// <param name="error">null when there are no results, because their component reports why</param>
+        /// <returns>false if the shader can not be used</returns>
+        protected bool SetGrids(ShaderValues values, DisplayPipeline display, DisplayTechnology technology, Func<string, ShaderBuffer> findOutput, out string error)
+        {
+            error = null;
+            foreach (var item in _grids)
+            {
+                var grid = item.Value;
+                var points = grid.Points;
+                int count = grid.PointCount;
+                long version = 0;
+                bool isOutput = item.Key.StartsWith(NeighborsPrefix, StringComparison.Ordinal);
+                if (isOutput)
+                {
+                    points = findOutput?.Invoke(item.Key.Substring(NeighborsPrefix.Length));
+                    count = points?.ElementCount ?? 0;
+                    points = points ?? grid.Points;
+                }
+                else if (grid.ResultId != null)
+                {
+                    var results = ComputeOutput.FindResults(grid.ResultId);
+                    if (results == null)
+                        return false;
+                    points = results as ShaderBuffer;
+                    if (points == null)
+                    {
+                        error = $"'{item.Key}' needs points, but the GL Compute component writes a RWTexture2D";
+                        return false;
+                    }
+                    count = points.ElementCount;
+                    version = ComputeOutput.FindIteration(grid.ResultId).Version;
+                }
+
+                // Building is a lot of work, so do not do it for every viewport
+                if (isOutput || grid.Technology != technology || grid.Version != version)
+                {
+                    grid.Technology = DisplayTechnology.None;
+                    bool success = display != null ?
+                        grid.Grid.Build(display, points, _neighborRadius, count, out error) :
+                        grid.Grid.Build(technology, points, _neighborRadius, count, out error);
+                    if (!success)
+                    {
+                        error = $"Could not find neighbors for '{item.Key}'. {error}";
+                        return false;
+                    }
+                    grid.Technology = technology;
+                    grid.Version = version;
+                }
+                grid.Grid.SetValues(values, item.Key);
+            }
+            return true;
+        }
+
+        /// <summary>Set the Rhino::Mesh variables of a shader</summary>
+        protected void SetMeshes(ShaderValues values)
+        {
+            foreach (var input in _gpuMeshes)
+                input.Value.Mesh.SetValues(values, input.Key);
+        }
+
+        protected void DisposeMeshesAndGrids()
+        {
+            foreach (var grid in _grids.Values)
+                grid.Dispose();
+            _grids.Clear();
+            foreach (var input in _gpuMeshes.Values)
+                input.Mesh.Dispose();
+            _gpuMeshes.Clear();
+        }
+
+        // Something that is the same object as long as the geometry does not change
+        static object GetSource(IGH_Goo goo)
+        {
+            switch (goo)
+            {
+                case GH_Mesh mesh: return mesh.Value;
+                case GH_Brep brep: return brep.Value;
+                case GH_Surface surface: return surface.Value;
+                case GH_SubD subd: return subd.Value;
+            }
+            return goo;
+        }
+
+        Mesh JoinMeshes(string name, List<IGH_Goo> goo)
+        {
+            var meshes = new List<Mesh>();
+            foreach (var item in goo)
+            {
+                var converted = item as GH_Mesh;
+                if (converted == null)
+                {
+                    // The same way that a mesh parameter does it
+                    converted = new GH_Mesh();
+                    if (!converted.CastFrom(item))
+                        converted = null;
+                }
+                if (converted?.Value != null)
+                    meshes.Add(converted.Value);
+                else
+                    AddProblem($"Could not convert {item.TypeName} to a mesh for '{name}'");
+            }
+            if (meshes.Count == 1)
+                return meshes[0];
+            var rc = new Mesh();
+            rc.Append(meshes);
+            return rc;
         }
 
         protected bool HasInput(string name) => _inputs.TryGetValue(name, out var goo) && goo.Count > 0;
@@ -116,6 +410,11 @@ namespace ghgl
             string name = parameter.Name;
             if (parameter.ValueType == ShaderValueType.Sampler)
                 return true; // Rhino sets these
+            string structName = FindStruct(name);
+            if (structName != null && _gpuMeshes.ContainsKey(structName))
+                return true; // SetMeshes does
+            if (structName != null && _grids.ContainsKey(structName))
+                return true; // SetGrids does
 
             if (!HasInput(name))
             {
@@ -146,12 +445,18 @@ namespace ghgl
             switch (parameter.ValueType)
             {
                 case ShaderValueType.Texture2D:
+                    if (ComputeOutput.IsOutput(goo[0], out string textureId))
+                    {
+                        textures.Remove(name);
+                        _computeResults[name] = textureId;
+                        return true;
+                    }
                     SetTexture(values, textures, name, goo[0]);
                     return true;
                 case ShaderValueType.StructuredBuffer:
                     if (ComputeOutput.IsOutput(goo[0], out string id))
                     {
-                        _computeBuffers[name] = id;
+                        _computeResults[name] = id;
                         return true;
                     }
                     return SetElements(values, name, CreateElements(parameter, goo, goo.Count));
@@ -292,34 +597,43 @@ namespace ghgl
             return rc;
         }
 
-        void SetTexture(ShaderValues values, Dictionary<string, object> textures, string name, IGH_Goo goo)
+        /// <param name="name"></param>
+        /// <param name="goo">path, URL or Bitmap</param>
+        /// <param name="key">something that is different when the image is different</param>
+        /// <param name="dispose">true if the bitmap has to be disposed</param>
+        /// <returns>null if goo is not an image</returns>
+        protected GLSLViewModel.SamplerUniformData FindImage(string name, IGH_Goo goo, out object key, out bool dispose)
         {
-            // Something that is different when the image is different
-            object key = null;
-            GLSLViewModel.SamplerUniformData image = null;
-            bool dispose = false;
+            key = null;
+            dispose = false;
             if (goo != null && goo.CastTo(out string path) && !string.IsNullOrWhiteSpace(path))
             {
-                if (FrameTextures.IsComponentOutput(path, out _))
-                {
-                    textures.Remove(name);
-                    _frameTextures[name] = path;
-                    return;
-                }
                 bool isUrl = path.StartsWith("http:/", StringComparison.OrdinalIgnoreCase) ||
                     path.StartsWith("https:/", StringComparison.OrdinalIgnoreCase);
                 if (!isUrl && !System.IO.File.Exists(path) && _folder != null)
                     path = System.IO.Path.Combine(_folder, System.IO.Path.GetFileName(path));
                 key = System.IO.File.Exists(path) ? $"{path}|{System.IO.File.GetLastWriteTimeUtc(path).Ticks}" : path;
-                image = new GLSLViewModel.SamplerUniformData(name, path);
                 dispose = true;
+                return new GLSLViewModel.SamplerUniformData(name, path);
             }
-            else if (goo != null && goo.CastTo(out System.Drawing.Bitmap bitmap) && bitmap != null)
+            if (goo != null && goo.CastTo(out System.Drawing.Bitmap bitmap) && bitmap != null)
             {
                 key = bitmap;
-                image = new GLSLViewModel.SamplerUniformData(name, bitmap);
+                return new GLSLViewModel.SamplerUniformData(name, bitmap);
+            }
+            return null;
+        }
+
+        void SetTexture(ShaderValues values, Dictionary<string, object> textures, string name, IGH_Goo goo)
+        {
+            if (goo != null && goo.CastTo(out string id) && FrameTextures.IsComponentOutput(id, out _))
+            {
+                textures.Remove(name);
+                _frameTextures[name] = id;
+                return;
             }
 
+            var image = FindImage(name, goo, out object key, out bool dispose);
             if (key != null && textures.TryGetValue(name, out object existing) && Equals(existing, key))
                 return;
             textures.Remove(name);

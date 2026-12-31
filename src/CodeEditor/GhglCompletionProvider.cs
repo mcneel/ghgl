@@ -1,6 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using Rhino.Display;
 
 namespace ghgl.CodeEditor
 {
@@ -34,6 +37,7 @@ namespace ghgl.CodeEditor
         }
 
         public static readonly char[] Triggers = new char[] { ' ', '_' };
+        public static readonly char[] SlangTriggers = new char[] { ' ', '_', '.', ':' };
 
         public static Task<string[]> GetCompletion(string code, int position, char ch)
         {
@@ -59,11 +63,15 @@ namespace ghgl.CodeEditor
 
         public static Task<string[]> GetSlangCompletion(string code, int position, char ch)
         {
+           if (FindModuleItems(code, position, out string[] items))
+               return Task.FromResult(items);
+           if (ch == '.' || ch == ':')
+               return Task.FromResult(Array.Empty<string>());
            string word = WordAtPosition(code, position);
            if (_slangKeywords == null)
            {
-               string keywords = "uniform struct float float2 float3 float4 float3x3 float4x4 int int2 int3 int4 " +
-                   "uint uint2 uint3 uint4 bool Texture2D SamplerState StructuredBuffer RWStructuredBuffer SV_DispatchThreadID numthreads SV_Position SV_Target " +
+               string keywords = "import uniform struct float float2 float3 float4 float3x3 float4x4 int int2 int3 int4 " +
+                   "uint uint2 uint3 uint4 bool Texture2D SamplerState StructuredBuffer RWStructuredBuffer RWTexture2D SV_DispatchThreadID numthreads SV_Position SV_Target " +
                    "SV_VertexID SV_InstanceID SV_IsFrontFace mul normalize dot cross lerp saturate frac " +
                    "if else for return void nointerpolation discard const static";
                _slangKeywords = keywords.Split(' ');
@@ -79,6 +87,49 @@ namespace ghgl.CodeEditor
                _slangBuiltins = names.ToArray();
            }
            return Task.FromResult(FindMatches(word, word.StartsWith("_") ? _slangBuiltins : _slangKeywords));
+        }
+
+        /// <summary>
+        /// Get the names of modules after "import", and what is in the imported ones after "Rhino::"
+        /// </summary>
+        /// <returns>false if the position is not after one of these</returns>
+        static bool FindModuleItems(string code, int position, out string[] items)
+        {
+            items = null;
+            if (code == null || position < 0 || position > code.Length)
+                return false;
+            string line = code.Substring(0, position);
+            line = line.Substring(line.LastIndexOfAny(new[] { '\r', '\n' }) + 1);
+
+            var import = Regex.Match(line, @"^\s*import\s+([\w.]*)$");
+            if (import.Success)
+            {
+                // The editor only replaces the part after the last dot
+                string typed = import.Groups[1].Value;
+                string start = typed.Substring(0, typed.LastIndexOf('.') + 1);
+                items = ShaderLibrary.GetRhinoModuleNames().Where(n => n.StartsWith(start, StringComparison.Ordinal))
+                    .Select(n => n.Substring(start.Length)).ToArray();
+                return true;
+            }
+
+            var member = Regex.Match(line, @"\bRhino::(\w*)$");
+            if (!member.Success)
+                return false;
+            var imported = Regex.Matches(code, @"^\s*import\s+([\w.]+)\s*;", RegexOptions.Multiline).Cast<Match>().Select(m => m.Groups[1].Value);
+            items = imported.Distinct().SelectMany(PublicNames)
+                .Where(n => n.StartsWith(member.Groups[1].Value, StringComparison.OrdinalIgnoreCase)).Distinct().OrderBy(n => n).ToArray();
+            return true;
+        }
+
+        /// <summary>Functions and structs that a module from Rhino has. Members of structs are not in the list</summary>
+        static IEnumerable<string> PublicNames(string module)
+        {
+            string source = ShaderLibrary.GetRhinoModuleSource(module);
+            if (source == null)
+                return Array.Empty<string>();
+            // Everything is in a namespace, so members of structs are indented more
+            return Regex.Matches(source, @"^ {0,2}public\s+(?:struct\s+(\w+)|[\w<>]+\s+(\w+)\s*\()", RegexOptions.Multiline)
+                .Cast<Match>().Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value);
         }
 
         static string[] FindMatches(string word, string[] list)

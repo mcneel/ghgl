@@ -1199,7 +1199,6 @@ namespace ghgl
 
             var technology = args.Display.Technology;
             SlangShader.SetDrawnTechnology(technology);
-            SlangBuiltIn.FrameTimes.BeginFrame(args.Display);
             ComputeFrames.BeginViewport(args.Display);
 
             // This finds the frame textures that shaders use, which also decide the order
@@ -1212,7 +1211,7 @@ namespace ghgl
                 if (component._model.Slang.Prepare(args.Display, component._model.DrawMode))
                 {
                     frameTextures.UnionWith(component._model.Slang.FrameTextureIds);
-                    GLComputeComponent.Prepare(args.Display, component._model.Slang.ComputeBufferIds, computeComponents);
+                    GLComputeComponent.Prepare(technology, component._model.Slang.ComputeResultIds, computeComponents);
                 }
             }
             foreach (var component in computeComponents)

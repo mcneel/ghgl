@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using Eto.Forms;
 using System.ComponentModel;
 using ghgl.CodeEditor;
@@ -57,7 +58,7 @@ namespace ghgl
                 var model = DataContext as GLSLViewModel;
                 var editor = new ShaderEditorControl(type, model);
                 if (type == ShaderType.Slang)
-                    editor.RegisterCompletionsLegacyProviderAsync(GhglCompletionProvider.GetSlangCompletion, GhglCompletionProvider.Triggers);
+                    editor.RegisterCompletionsLegacyProviderAsync(GhglCompletionProvider.GetSlangCompletion, GhglCompletionProvider.SlangTriggers);
                 else
                     editor.RegisterCompletionsLegacyProviderAsync(GhglCompletionProvider.GetCompletion, GhglCompletionProvider.Triggers);
                 sc.Control = editor;
@@ -213,6 +214,7 @@ namespace ghgl
                 edit.Items.Add(uniformBuiltinMenu);
                 if (!isCompute)
                     edit.Items.Add(attributeBuiltinMenu);
+                edit.Items.Add(CreateImportMenu());
                 Menu.Items.RemoveAt(2);
             }
             Resizable = true;
@@ -325,6 +327,24 @@ namespace ghgl
         ShaderEditorControl ActiveEditorControl()
         {
             return _tabarea.SelectedPage.Content as ShaderEditorControl;
+        }
+
+        ButtonMenuItem CreateImportMenu()
+        {
+            var rc = new ButtonMenuItem { Text = "Import Rhino Module" };
+            foreach (string name in Rhino.Display.ShaderLibrary.GetRhinoModuleNames())
+            {
+                var menuitem = rc.Items.Add(new SimpleCommand(name, () => ActiveEditorControl()?.InsertText($"import {name};\n")));
+                menuitem.ToolTip = DescribeModule(name);
+            }
+            return rc;
+        }
+
+        // The first comment in the source, without its title and the notes for developers of Rhino
+        static string DescribeModule(string name)
+        {
+            var lines = (Rhino.Display.ShaderLibrary.GetRhinoModuleSource(name) ?? "").Split('\n').Select(l => l.Trim());
+            return string.Join("\n", lines.Skip(1).TakeWhile(l => l.StartsWith("// ")).Select(l => l.Substring(3)));
         }
 
         void AddSlangBuiltIns(ButtonMenuItem menu, System.Collections.Generic.IEnumerable<SlangBuiltIn> builtIns, Func<SlangBuiltIn, string> getText)

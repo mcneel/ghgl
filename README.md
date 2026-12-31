@@ -54,6 +54,11 @@ Slang samples are in `samples/slang`. These were made for Slang and are good one
 - `sketch` - redraws the open model as a pencil sketch. Uses `_colorBuffer` and `_depthBuffer`
 - `depth_of_field` - blurs what is not in focus. Three components that use the C and D outputs of each other
 - `particles` - particles that bounce off a sphere that can be dragged. Uses a GL Compute component
+- `reaction_diffusion` - patterns that grow like the ones on fish and corals, with a brush point that can be dragged.
+  A GL Compute component writes a texture
+- `rain` - drops that land on a mesh, run down it and drip off. Uses a `Rhino::Mesh` input, and modules from Rhino for
+  noise and lighting
+- `flock` - birds that fly in flocks and get away from a hawk that can be dragged. Uses a `Rhino::NeighborGrid`
 
 The rest are copies of definitions in `samples`, `docs` and `src/tests`.
 Most of them also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
@@ -100,12 +105,66 @@ float4 fragmentMain() : SV_Target
 }
 ```
 
+#### Modules from Rhino
+
+Rhino has functions that every Slang shader can use. Put `import Rhino.Noise;` at the start of the code, and then call
+them with `Rhino::` in front, like `Rhino::Noise(point)`. _Import Rhino Module_ in the editor lists the modules, and
+typing `Rhino::` lists what is in the ones that are imported.
+
+- `Rhino.Noise` - random numbers, `Noise`, `FractalNoise`, `CurlNoise` and `CellNoise`
+- `Rhino.Color` - color spaces, and `FalseColor` for the colors of an analysis
+- `Rhino.Lighting` - `DiffuseLight` and `SpecularLight` from up to 16 lights in the viewport
+- `Rhino.Mesh` - find locations on a mesh
+- `Rhino.Neighbors` - find points that are close to a location
+
+Declare a `Rhino::Mesh` to use a mesh in any function, for example to make particles collide with it. The input with
+the same name can be a mesh or anything that Grasshopper can convert to one. All meshes in a list are joined.
+
+```slang
+import Rhino.Mesh;
+Rhino::Mesh obstacle;
+```
+
+- `obstacle.ClosestPoint(location, maxDistance)` finds the closest location, and `obstacle.Raycast(origin, direction, maxDistance)`
+  the first place that a ray hits. Both return a struct with `isFound`, `position`, `normal`, `distance` and `isInside`
+- The front of the faces has to be the outside. Flip a mesh when `isInside` is the wrong way around
+- A mesh is copied when it changes. That takes time for large ones, so it is not for a mesh that is different in every frame
+
+Declare a `Rhino::NeighborGrid` to find points that are close to each other. Add an input named `_neighborRadius` with
+the distance to look in. Declare `uniform float _neighborRadius` to use it in the code.
+
+```slang
+import Rhino.Neighbors;
+RWStructuredBuffer<float4> position;
+Rhino::NeighborGrid _neighbors_position;
+```
+
+- `_neighbors_position` has the results that a GL Compute component wrote to `position` in its last step. It is made
+  again before every step. There is nothing in it for the first step, unless `position` has starting values
+- For any other name, connect a list of points or an output of a GL Compute component to an input with that name.
+  This also works in a GL Shader
+- The points have to be `float3` or `float4`. Only the first three numbers are used
+- These lines go through the neighbors of particle `i`. It is one of them, so it has to be skipped
+
+```slang
+Rhino::NeighborQuery near = _neighbors_position.FindNeighbors(position[i].xyz, _neighborRadius);
+while (near.Next())
+{
+  if (near.index != i)
+    push += position[i].xyz - near.position;
+}
+```
+
+The time that this takes depends on how many neighbors there are, so use a small radius when there are a lot of points.
+
+The members of other structs are separate inputs with names like `material.color`.
+
 #### Compute shaders
 
 The GL Compute component runs a Slang function that is marked with `[shader("compute")]`. It writes to
-`RWStructuredBuffer` variables, and each of these is an output of the component. Connect an output to an
-input for a `StructuredBuffer` of a GL Shader or another GL Compute component. The results stay on the GPU,
-so a panel only shows text that identifies them.
+`RWStructuredBuffer` and `RWTexture2D` variables, and each of these is an output of the component. Connect an output
+to an input for a `StructuredBuffer` or `Texture2D` of a GL Shader or another GL Compute component. The results stay on the GPU,
+so a panel only shows text that identifies them. GL Read copies them.
 
 - An input with the name of a `RWStructuredBuffer` sets its starting values. They are 0 without one
 - The function is called once for each starting value. Add an input named `_count` to use another number. Two or
@@ -121,11 +180,34 @@ so a panel only shows text that identifies them.
   never more than 0.1
 - Declare `StructuredBuffer<float4> _previous_position` to read the results of the last step while writing to
   `RWStructuredBuffer<float4> position`. Use this when results depend on each other
-- It only runs while a GL Shader that uses the results is visible, and once for each frame no matter how many
+- It only runs while a visible GL Shader or a GL Read uses the results, and once for each frame no matter how many
   viewports there are
 - Outputs are updated when the editor is closed
 
-`RWTexture2D` is not supported yet, and results can not be used by other Grasshopper components.
+These are different for textures:
+
+- Use `RWTexture2D<float4>` or `RWTexture2D<float>`. They have 16 bit and 32 bit floats, so values can be negative or
+  more than 1. Not every graphics card can filter `RWTexture2D<float>`, so read it with `Load` instead of `Sample`
+- Add an input named `_textureSize` with two numbers, the width and height in pixels. Declare `uniform int2 _textureSize`
+  to use it in the code. Without this input the size comes from the starting image, `_count` when that has two numbers,
+  or the texture of another GL Compute component that is connected
+- The function is called once for each pixel, unless there is a `_count` or a `RWStructuredBuffer` with starting values
+- An input with the name of a `RWTexture2D` is for a starting image, which can be a file, a URL or a bitmap. The texture
+  has the size of the image
+- A `RWTexture2D<float4>` can only be written. Declare `Texture2D<float4> _previous_image` to read the results of the last
+  step while writing to `RWTexture2D<float4> image`
+- (0,0) is the lower left, like in other images
+
+Connect an output to a GL Read component to use the results in other Grasshopper components. It returns a
+point for each result, and lists with the first, second, third and fourth number (X, Y, Z and W). Pixels of a
+texture are in rows from left to right, starting with the bottom row.
+
+- Grasshopper has to wait for the GPU, so leave it out when the results are only drawn
+- It reads the results when a solution runs. To follow a simulation, connect a Timer to the GL Compute component
+- A visible GL Shader is not needed. When nothing draws a simulation, each solution of the GL Compute component is
+  one step
+- Code that uses values of a view, like `_worldToClip` or `_colorBuffer`, and code that reads images
+  only runs while a view is drawn
 
 #### Build and Publish
 
