@@ -56,8 +56,20 @@ namespace ghgl
         public static IReadOnlyList<SlangBuiltIn> ComputeUniforms { get; } = new[]
         {
             new SlangBuiltIn(ComputeIteration.CountName, ShaderValueType.Int, 0, "number of results. Can also be int2 or int3 when the _count input has more than one number"),
-            new SlangBuiltIn(ComputeIteration.TextureSizeName, ShaderValueType.Int2, 0, "width and height of the textures that are written, in pixels"),
+            new SlangBuiltIn(ShaderInputs.MaximumCountName, ShaderValueType.Int, 0, "number of results that fit when the _maximumCount input is used"),
+            new SlangBuiltIn(ComputeIteration.TextureSizeName, ShaderValueType.Int2, 0, "width and height of the textures that are written, in pixels. Can also be int3, with the depth of 3D textures"),
             new SlangBuiltIn(ComputeIteration.StepName, ShaderValueType.Int, 0, "number of times that this ran since the start. 0 is the first time"),
+        };
+
+        /// <summary>For the function of a GL Wrangle component. Other uniforms that Rhino sets also work there</summary>
+        public static IEnumerable<SlangBuiltIn> WrangleParameters { get; } = new[]
+        {
+            new SlangBuiltIn(WrangleSource.IndexName, ShaderValueType.Int, 0, "index of the value that the function runs for"),
+            new SlangBuiltIn(ComputeIteration.CountName, ShaderValueType.Int, 0, "number of values that the function runs for"),
+            new SlangBuiltIn(ComputeIteration.StepName, ShaderValueType.Int, 0, "number of times that this ran since the start. 0 is the first time"),
+            new SlangBuiltIn(ShaderInputs.NeighborRadiusName, ShaderValueType.Float, 0, "distance to find neighbors in"),
+            new SlangBuiltIn("_time", ShaderValueType.Float, 0, "seconds since the shader was compiled"),
+            new SlangBuiltIn("_timeDelta", ShaderValueType.Float, 0, "seconds since the last time that this ran"),
         };
 
         public static SlangBuiltIn FindComputeUniform(string name)
