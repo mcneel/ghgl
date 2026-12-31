@@ -137,12 +137,17 @@ namespace ghgl
 
             DataContext = model;
             bool isCompute = isSlang && model.Slang.IsCompute;
-            Title = isCompute ? $"Slang Compute Shader - {componentName}" : isSlang ? $"Slang Shader - {componentName}" : $"GLSL Shader - {componentName}";
+            bool isWrangle = isCompute && model.Slang.IsWrangle;
+            Title = isWrangle ? $"Slang Wrangle - {componentName}" : isCompute ? $"Slang Compute Shader - {componentName}" : isSlang ? $"Slang Shader - {componentName}" : $"GLSL Shader - {componentName}";
 
             var uniformBuiltinMenu = new ButtonMenuItem { Text = "Insert Built-In Uniform" };
-            if (isCompute)
+            if (isWrangle) // these are parameters of the function
+                AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.WrangleParameters, bi => bi.Declaration);
+            else if (isCompute)
                 AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.ComputeUniforms, bi => $"{bi.UniformDeclaration};");
-            if (isSlang)
+            if (isWrangle)
+                uniformBuiltinMenu.Text = "Insert Built-In Parameter";
+            else if (isSlang)
                 AddSlangBuiltIns(uniformBuiltinMenu, SlangBuiltIn.Uniforms, bi => $"{bi.UniformDeclaration};");
             else foreach(var bi in BuiltIn.GetUniformBuiltIns())
             {

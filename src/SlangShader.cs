@@ -42,6 +42,7 @@ namespace ghgl
                 if (string.Equals(_code, value, StringComparison.Ordinal))
                     return;
                 _code = value;
+                Wrangle = null;
                 _program?.Dispose();
                 _program = null;
                 _lastDrawError = null;
@@ -76,13 +77,25 @@ namespace ghgl
             var technology = ViewportTechnology;
             if (technology == DisplayTechnology.None)
                 technology = Rhino.Runtime.HostUtils.RunningOnOSX ? DisplayTechnology.Metal : DisplayTechnology.Direct3d11;
+            if (IsWrangle)
+            {
+                Wrangle = Wrangle ?? new WrangleSource(_code);
+                if (Wrangle.Error != null)
+                    return false;
+            }
             if (_program == null)
-                _program = new ShaderProgram(_code);
+                _program = new ShaderProgram(Wrangle?.ShaderCode ?? _code);
             return _program.Compile(technology) && _program.IsCompute == IsCompute;
         }
 
         /// <summary>true for a GL Compute component, which has a compute function instead of vertex and fragment functions</summary>
         public bool IsCompute { get; set; }
+
+        /// <summary>true for a GL Wrangle component. The code is only a function that a compute function calls</summary>
+        public bool IsWrangle { get; set; }
+
+        /// <summary>What was found in the code of a GL Wrangle component. null when it has not been compiled</summary>
+        public WrangleSource Wrangle { get; private set; }
 
         /// <summary>null when the code has not been compiled</summary>
         public ShaderProgram Program => _program;
@@ -95,14 +108,20 @@ namespace ghgl
         {
             if (string.IsNullOrWhiteSpace(_code))
                 return new[] { new CompileError("The shader does not have any source code") };
+            if (Wrangle?.Error != null)
+                return new[] { new CompileError(Wrangle.Error) };
             if (_program != null && _program.IsCompiled && _program.IsCompute != IsCompute)
             {
                 return new[] { new CompileError(IsCompute ?
                     "The code needs a function that is marked with [shader(\"compute\")]. Use a GL Shader component to draw" :
                     "This is a compute function. Use a GL Compute component to run it") };
             }
-            return Diagnostics.Where(d => d.IsError).Select(d => new CompileError(d)).ToArray();
+            return Diagnostics.Where(d => d.IsError).Select(d => IsGenerated(d) ?
+                new CompileError($"In the parameters of {WrangleSource.FunctionName}. {d.Message.Trim()}") : new CompileError(d)).ToArray();
         }
+
+        /// <summary>true if the line of a diagnostic is not in Code</summary>
+        public bool IsGenerated(ShaderDiagnostic diagnostic) => Wrangle != null && Wrangle.IsGenerated(diagnostic);
 
         /// <summary>
         /// Copies of the frame that this shader reads. See FrameTextures
@@ -238,6 +257,9 @@ namespace ghgl
         ShaderProgram _program; // what _items were made for
         uint _drawMode;
         bool _changed = true;
+        // Results with the number of vertices and instances, or null when those are known. See ComputeOutput
+        string _vertexCountId;
+        string _instanceCountId;
 
         public SlangIteration(int index) : base(index)
         {
@@ -279,6 +301,13 @@ namespace ghgl
             ClearResults();
             UpdateMeshes(program);
             UpdateGrids(program);
+            _vertexCountId = _meshes == null ? FindCountOutput(VertexCountName) : null;
+            _instanceCountId = FindCountOutput(InstanceCountName);
+            // So the components that count run before this
+            if (_vertexCountId != null)
+                _computeResults[VertexCountName] = _vertexCountId;
+            if (_instanceCountId != null)
+                _computeResults[InstanceCountName] = _instanceCountId;
 
             int count = _meshes?.Count ?? 1;
             while (_items.Count > count)
@@ -306,7 +335,7 @@ namespace ghgl
                 item.Draw.DepthTesting = depthTesting;
                 item.Draw.DepthWriting = depthWriting;
                 SetFrameTextures(item.Draw);
-                if (!SetComputeResults(item.Draw, program, out string resultError) ||
+                if (!SetComputeResults(item.Draw, program, out string resultError) || !SetCounts(item.Draw, out resultError) ||
                     !SetGrids(item.Draw, display, display.Technology, null, out resultError))
                 {
                     rc = resultError ?? rc;
@@ -316,6 +345,27 @@ namespace ghgl
                     rc = error;
             }
             return rc;
+        }
+
+        // This has to be done every time, because the results can move to another buffer
+        bool SetCounts(ShaderDraw draw, out string error)
+        {
+            error = null;
+            if (_vertexCountId != null)
+            {
+                var buffer = FindCountBuffer(VertexCountName, _vertexCountId, out error);
+                if (buffer == null)
+                    return false;
+                draw.SetVertexCount(buffer, 0, draw.VertexCount);
+            }
+            if (_instanceCountId != null)
+            {
+                var buffer = FindCountBuffer(InstanceCountName, _instanceCountId, out error);
+                if (buffer == null)
+                    return false;
+                draw.SetInstanceCount(buffer, 0, draw.InstanceCount);
+            }
+            return true;
         }
 
         void UpdateItem(Item item, int itemIndex, Mesh mesh)
@@ -331,8 +381,19 @@ namespace ghgl
             }
             SetMeshes(item.Draw);
 
-            item.Draw.InstanceCount = TryGetCount(InstanceCountName, out int instances) ? instances : 1;
+            if (_instanceCountId != null)
+                item.Draw.InstanceCount = GetMaximumCount(InstanceCountName); // SetCounts sets the buffer
+            else
+                item.Draw.InstanceCount = TryGetCount(InstanceCountName, out int instances) ? instances : 1;
             item.CanDraw = canDraw;
+        }
+
+        int GetMaximumCount(string name)
+        {
+            int rc = FindMaximumCount(_program);
+            if (rc == 0)
+                AddProblem($"Add an input named {MaximumCountName} with the largest number that {name} can be");
+            return rc;
         }
 
         // Returns: false if there is nothing that can be drawn
@@ -384,7 +445,19 @@ namespace ghgl
             if (!rc)
                 return false;
 
-            if (!TryGetCount(VertexCountName, out int requested))
+            int requested;
+            if (_vertexCountId != null)
+            {
+                requested = _vertexCount > 0 && !HasInput(MaximumCountName) ? _vertexCount : GetMaximumCount(VertexCountName);
+                if (requested == 0)
+                    return false;
+                if (_drawMode == OpenGL.GL_LINE_LOOP || _drawMode == OpenGL.GL_TRIANGLE_FAN)
+                {
+                    AddProblem($"This draw mode can not get {VertexCountName} from a GL Compute component. Use another one");
+                    return false;
+                }
+            }
+            else if (!TryGetCount(VertexCountName, out requested))
                 requested = _vertexCount > 0 ? _vertexCount : -1;
             if (requested >= 0 && mesh == null)
                 vertexCount = _program.VertexInputs.Count > 0 ? Math.Min(requested, vertexCount) : requested;

@@ -99,7 +99,7 @@ namespace ghgl
                 foreach (var diagnostic in _model.Slang.Diagnostics)
                 {
                     // Lines in a module that is imported are not lines in this code
-                    if (diagnostic.Line < 1 || !string.IsNullOrEmpty(diagnostic.ModuleName))
+                    if (diagnostic.Line < 1 || !string.IsNullOrEmpty(diagnostic.ModuleName) || _model.Slang.IsGenerated(diagnostic))
                         continue;
                     // mark the rest of the line. The editor limits this to the end of it
                     var severity = diagnostic.IsError ? Ed.Core.Models.DiagnosticSeverity.Error : Ed.Core.Models.DiagnosticSeverity.Warning;
