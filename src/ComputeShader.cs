@@ -180,7 +180,7 @@ namespace ghgl
             var program = _shader.ComputeProgram;
             if (program == null || !program.IsCompiled || !program.IsCompute)
                 return Array.Empty<string>();
-            item.Update(program);
+            item.Update(program, _shader.Wrangle);
             return item.Problems;
         }
 
@@ -217,7 +217,7 @@ namespace ghgl
 
             // The code can change without a new solution
             foreach (var iteration in _iterations)
-                iteration.Update(program);
+                iteration.Update(program, _shader.Wrangle);
             return true;
         }
 
@@ -272,14 +272,21 @@ namespace ghgl
     {
         /// <summary>Input that sets how many times the function is called, and the size of the results. One to three numbers</summary>
         public const string CountName = "_count";
-        /// <summary>Input with the width and height of textures that are written, when that is not _count</summary>
+        /// <summary>
+        /// Name of a RWStructuredBuffer with one uint that is 0 at the start of every step. Functions that
+        /// make a list use it to count, and the output can be a count for other components
+        /// </summary>
+        public const string CounterName = "_counter";
+        /// <summary>Input with the width, height and depth of textures that are written, when that is not _count</summary>
         public const string TextureSizeName = "_textureSize";
         /// <summary>Input that goes back to the starting values, and stays there while it is true</summary>
         public const string ResetName = "_reset";
         /// <summary>Uniform with the number of times that this ran since the start</summary>
         public const string StepName = "_step";
+        /// <summary>Input with the number of steps to run at a time. 1 without it</summary>
+        public const string IterationsName = "_iterations";
         /// <summary>
-        /// Start of the name of a StructuredBuffer or Texture2D that has the results of the previous
+        /// Start of the name of a StructuredBuffer, Texture2D or Texture3D that has the results of the previous
         /// step. For example _previous_position for a RWStructuredBuffer named position.
         /// </summary>
         public const string PreviousPrefix = "_previous_";
@@ -291,15 +298,13 @@ namespace ghgl
         public const string RepeatName = "_repeat";
         const string TimeDeltaName = "_timeDelta";
         const int MaxGroups = 65535;
-<<<<<<< Updated upstream
-=======
         // The GPU runs behind the CPU. Without waiting now and then a lot of iterations could not be canceled
         const int RunsBeforeWaiting = 32;
         // A step of several functions has a lot of small runs, and waiting in every frame would be slow
         const int RunsBeforeWaitingForSeveral = 256;
->>>>>>> Stashed changes
 
         const int MaxTextureSize = 16384;
+        const int MaxTextureSize3D = 2048;
 
         /// <summary>Something that the compute function writes</summary>
         abstract class Output : IDisposable
@@ -362,8 +367,43 @@ namespace ghgl
             public int ElementSize;
             public int ElementCount;
             public Array Start; // null for zeros
+            /// <summary>Results of another component to start with, or null. See ComputeOutput</summary>
+            public string StartId;
+            /// <summary>The buffer for StartId. Only used in the first step, and null when that was copied</summary>
+            public ShaderBuffer Upstream;
 
             protected override IDisposable Create() => new ShaderBuffer();
+
+            /// <summary>Call after SetStart when there is a StartId</summary>
+            /// <returns>false if upstream could not be copied</returns>
+            public bool SetUpstream(ShaderBuffer upstream, out string error)
+            {
+                error = null;
+                Upstream = upstream;
+                if (upstream.ElementCount >= ElementCount)
+                    return true; // it can be read without a copy
+                Upstream = null;
+                switch (ElementSize)
+                {
+                    case 4: return CopyRepeated<float>(upstream, out error);
+                    case 8: return CopyRepeated<Point2f>(upstream, out error);
+                    case 12: return CopyRepeated<Point3f>(upstream, out error);
+                    default: return CopyRepeated<Vec4>(upstream, out error);
+                }
+            }
+
+            // T only needs to have the right size
+            bool CopyRepeated<T>(ShaderBuffer upstream, out string error) where T : unmanaged
+            {
+                var elements = new T[ElementCount];
+                int count = upstream.ElementCount;
+                var data = new T[count];
+                if (!upstream.GetData(0, data, out error))
+                    return false;
+                Array.Copy(data, elements, count);
+                Array.Fill(elements, data[count - 1], count, elements.Length - count);
+                return ((ShaderBuffer)Results).SetData(elements) && (Previous == null || ((ShaderBuffer)Previous).SetData(elements));
+            }
 
             protected override bool SetStart(IDisposable results)
             {
@@ -379,6 +419,7 @@ namespace ghgl
             public ShaderTextureFormat Format;
             public int Width;
             public int Height;
+            public int Depth; // 0 for a RWTexture2D
             public byte[] Start; // null for zeros
             public object StartKey; // different when the image is different
 
@@ -387,6 +428,8 @@ namespace ghgl
             protected override bool SetStart(IDisposable results)
             {
                 var texture = (ShaderTexture)results;
+                if (Depth > 0)
+                    return texture.SetSize(Format, Width, Height, Depth);
                 return Start == null ? texture.SetSize(Format, Width, Height) : texture.SetData(Format, Width, Height, Start);
             }
 
@@ -395,7 +438,12 @@ namespace ghgl
 
         public static bool IsOutput(ShaderParameter parameter)
         {
-            return parameter.ValueType == ShaderValueType.RWStructuredBuffer || parameter.ValueType == ShaderValueType.RWTexture2D;
+            return parameter.ValueType == ShaderValueType.RWStructuredBuffer || IsWrittenTexture(parameter);
+        }
+
+        static bool IsWrittenTexture(ShaderParameter parameter)
+        {
+            return parameter.ValueType == ShaderValueType.RWTexture2D || parameter.ValueType == ShaderValueType.RWTexture3D;
         }
 
         readonly Dictionary<string, Output> _outputs = new Dictionary<string, Output>();
@@ -427,7 +475,9 @@ namespace ghgl
         readonly Dictionary<string, object> _textures = new Dictionary<string, object>();
         readonly List<FunctionRun> _runs = new List<FunctionRun>();
         int[] _counts = { 0, 0, 0 };
-        int[] _textureSize = { 0, 0 };
+        int[] _textureSize = { 0, 0, 0 };
+        string _countId; // result of another component with the count, or null when _counts has it. See ComputeOutput
+        int _maximumCount; // number of elements in buffers without starting values
         GpuCompute _compute;
         ComputeProgram _program; // what _outputs were made for
         DisplayTechnology _technology = DisplayTechnology.None; // what has the results
@@ -436,12 +486,11 @@ namespace ghgl
         bool _restart = true;
         bool _hold; // stay at the start
         bool _dataChanged = true; // the results are for other inputs
+        WrangleSource _wrangle; // null for a GL Compute component
+        bool _isCanceled;
         int _step;
-<<<<<<< Updated upstream
-=======
         int _runsSinceWaiting;
         long _startVersion; // of the results of other components that this started with
->>>>>>> Stashed changes
         int _lastFrame = -1;
         DateTime _lastRunTime;
         DateTime _lastDrawTime; // last time that this ran for a view
@@ -457,7 +506,11 @@ namespace ghgl
 
         public bool IsRunning => _isValid && !(_hold && _step > 0);
 
-        public void Restart() => _restart = true;
+        public void Restart()
+        {
+            _restart = true;
+            _isCanceled = false;
+        }
 
         /// <summary>Changes every time that this runs</summary>
         public long Version => _version;
@@ -503,11 +556,11 @@ namespace ghgl
             }
         }
 
-        // Starts with y = 0, and x changes first
+        // Starts with z = 0 and y = 0, and x changes first
         static double[] Read(ShaderTexture texture, out int componentCount, out string error)
         {
             componentCount = texture.Format == ShaderTextureFormat.R32Float ? 1 : 4;
-            var bytes = new byte[texture.Width * texture.Height * ShaderTexture.BytesPerPixel(texture.Format)];
+            var bytes = new byte[texture.Width * texture.Height * Math.Max(texture.Depth, 1) * ShaderTexture.BytesPerPixel(texture.Format)];
             if (!texture.GetData(bytes, out error))
                 return null;
             return componentCount == 1 ? ToDoubles<byte, float>(bytes, v => v) : ToDoubles<byte, Half>(bytes, v => (double)v);
@@ -535,7 +588,14 @@ namespace ghgl
             return rc;
         }
 
-        int FindElementCount(string name)
+        /// <returns>true if this writes a buffer with this name that has one integer in each element</returns>
+        public bool HasIntegers(string name)
+        {
+            return _program != null && _program.Parameters.Any(p => p.Name == name && p.ValueType == ShaderValueType.RWStructuredBuffer &&
+                (p.BufferElementType == ShaderValueType.UInt || p.BufferElementType == ShaderValueType.Int));
+        }
+
+        public int FindElementCount(string name)
         {
             return _isValid && _outputs.TryGetValue(name, out Output output) && output is BufferOutput buffer ? buffer.ElementCount : 0;
         }
@@ -544,7 +604,7 @@ namespace ghgl
         int[] FindTextureSize(string name)
         {
             return _isValid && _outputs.TryGetValue(name, out Output output) && output is TextureOutput texture ?
-                new[] { texture.Width, texture.Height } : null;
+                new[] { texture.Width, texture.Height, texture.Depth } : null;
         }
 
         public void Dispose()
@@ -572,6 +632,7 @@ namespace ghgl
             _folder = folder;
             _inputsChanged = true;
             _dataChanged = true;
+            _isCanceled = false;
             var ids = new List<string>();
             foreach (var goo in inputs.Values)
             {
@@ -585,14 +646,9 @@ namespace ghgl
                 _restart = true;
         }
 
-<<<<<<< Updated upstream
-        /// <param name="program">must be a compiled compute function</param>
-        public void Update(ShaderProgram program)
-=======
         /// <param name="program">must be compiled compute functions</param>
         /// <param name="wrangle">what the program was made from, or null</param>
         public void Update(ComputeProgram program, WrangleSource wrangle)
->>>>>>> Stashed changes
         {
             if (!_inputsChanged && _program == program)
                 return;
@@ -601,6 +657,7 @@ namespace ghgl
             _inputsChanged = false;
             _dataChanged = true;
             _program = program;
+            _wrangle = wrangle;
             _compute = _compute ?? new GpuCompute();
             ClearResults();
 
@@ -611,9 +668,9 @@ namespace ghgl
             _isValid = false;
             bool isValid = outputs.Count > 0;
             if (!isValid)
-                AddProblem("The code needs a RWStructuredBuffer or a RWTexture2D to write results to");
+                AddProblem("The code needs a RWStructuredBuffer, RWTexture2D or RWTexture3D to write results to");
             var buffers = outputs.Where(p => p.ValueType == ShaderValueType.RWStructuredBuffer).ToList();
-            var textures = outputs.Where(p => p.ValueType == ShaderValueType.RWTexture2D).ToList();
+            var textures = outputs.Where(IsWrittenTexture).ToList();
             isValid = UpdateStartImages(textures) && isValid;
             isValid = UpdateTextureSize(textures) && isValid;
             isValid = UpdateCounts(buffers) && isValid;
@@ -629,12 +686,10 @@ namespace ghgl
             _isValid = isValid && _hasGrids;
         }
 
-        bool UpdateCounts(List<ShaderParameter> outputs)
+        bool UpdateCounts(List<ShaderParameter> buffers)
         {
+            var outputs = buffers.Where(p => p.Name != CounterName).ToList();
             var counts = new[] { 0, 1, 1 };
-<<<<<<< Updated upstream
-            if (HasInput(CountName))
-=======
             _countId = FindCountOutput(CountName);
             if (_countId != null)
             {
@@ -649,7 +704,6 @@ namespace ghgl
             else if (_wrangle != null)
                 counts[0] = FindElementCount();
             else if (HasInput(CountName))
->>>>>>> Stashed changes
                 ReadIntegers(CountName, counts);
             else
             {
@@ -664,8 +718,9 @@ namespace ghgl
                     // Once for each pixel
                     counts[0] = _textureSize[0];
                     counts[1] = _textureSize[1];
+                    counts[2] = Math.Max(1, _textureSize[2]);
                 }
-                if (counts[0] == 0 && outputs.Count > 0)
+                if (counts[0] == 0 && buffers.Count > 0)
                     AddProblem($"Add an input named {CountName} with the number of results, or connect a list of starting values to an input with the name of a RWStructuredBuffer");
             }
 
@@ -674,8 +729,6 @@ namespace ghgl
             _counts = counts;
             if (counts.Any(c => c < 1))
                 return false;
-<<<<<<< Updated upstream
-=======
             _maximumCount = 0;
             if (_wrangle == null && TryGetCount(MaximumCountName, out _maximumCount) && _maximumCount < 1)
             {
@@ -753,7 +806,6 @@ namespace ghgl
                 AddProblem($"'{run.Name}' does not write anything. A compute function needs a RWStructuredBuffer, RWTexture2D or RWTexture3D to write to");
                 return false;
             }
->>>>>>> Stashed changes
 
             if (TryGetCount(RepeatPrefix + run.Name, out int repeat))
                 run.RepeatCount = repeat; // can be 0 to leave it out
@@ -807,8 +859,6 @@ namespace ghgl
             return true;
         }
 
-<<<<<<< Updated upstream
-=======
         // Find inputs for a function that is not in the code, for example after it was renamed
         void CheckFunctionInputs()
         {
@@ -844,7 +894,6 @@ namespace ghgl
             return Math.Max(1, rc > 0 ? rc : Longest(WrangleParameterKind.Buffer));
         }
 
->>>>>>> Stashed changes
         void ReadIntegers(string name, int[] values)
         {
             var goo = _inputs[name];
@@ -856,15 +905,10 @@ namespace ghgl
             }
         }
 
-        // RhinoCommon only has the type of the elements for buffers, so find RWTexture2D<float> in the code
+        // RhinoCommon only has the type of the elements for buffers, so find RWTexture2D<float> and RWTexture3D<float> in the code
         bool HasOneFloat(string name)
         {
-<<<<<<< Updated upstream
-            string code = Regex.Replace(_program.Source, @"//[^\n]*|/\*.*?\*/", " ", RegexOptions.Singleline);
-            return Regex.IsMatch(code, $@"\bRWTexture2D\s*<\s*float\s*>\s*(\w+\s*,\s*)*{Regex.Escape(name)}\b");
-=======
             return Regex.IsMatch(ComputeProgram.RemoveComments(_program.Source), $@"\bRWTexture[23]D\s*<\s*float\s*>\s*(\w+\s*,\s*)*{Regex.Escape(name)}\b");
->>>>>>> Stashed changes
         }
 
         // Get the images for inputs with the same name as a texture that is written
@@ -879,6 +923,15 @@ namespace ghgl
                 var output = (TextureOutput)existing;
                 // Color images also use this because every graphics card can filter it, and results can be more than 1
                 output.Format = HasOneFloat(name) ? ShaderTextureFormat.R32Float : ShaderTextureFormat.RGBA16Float;
+                if (parameter.ValueType == ShaderValueType.RWTexture3D)
+                {
+                    if (HasInput(name))
+                    {
+                        AddProblem($"'{name}' can not have an input with starting values, because it is a RWTexture3D. Write them when {StepName} is 0");
+                        rc = false;
+                    }
+                    continue;
+                }
                 if (!HasInput(name))
                 {
                     if (output.StartKey != null)
@@ -954,27 +1007,35 @@ namespace ghgl
         // Textures that do not have a starting image all have the same size
         bool UpdateTextureSize(List<ShaderParameter> parameters)
         {
-            var size = new[] { 0, 0 };
+            var size = new[] { 0, 0, 0 };
+            bool is3D = parameters.Any(p => p.ValueType == ShaderValueType.RWTexture3D);
             if (parameters.Count > 0)
             {
                 var start = parameters.Select(p => (TextureOutput)_outputs[p.Name]).FirstOrDefault(o => o.Start != null);
                 if (HasInput(TextureSizeName))
                     ReadIntegers(TextureSizeName, size);
                 else if (start != null)
-                    size = new[] { start.Width, start.Height };
+                    size = new[] { start.Width, start.Height, 0 };
                 else if (HasInput(CountName) && _inputs[CountName].Count > 1)
                     ReadIntegers(CountName, size);
                 else
-                    size = FindInputTextureSize() ?? size;
-                if (size[0] < 1 || size[1] < 1)
+                    size = FindInputTextureSize(is3D) ?? size;
+                if (!is3D)
+                    size[2] = 0;
+                int most = is3D ? MaxTextureSize3D : MaxTextureSize;
+                if (size[0] < 1 || size[1] < 1 || (is3D && size[2] < 1))
                 {
-                    AddProblem($"Add an input named {TextureSizeName} with two numbers, the width and height of the results in pixels");
-                    size = new[] { 0, 0 };
+                    AddProblem(is3D ?
+                        $"Add an input named {TextureSizeName} with three numbers, the width, height and depth of the results in pixels" :
+                        $"Add an input named {TextureSizeName} with two numbers, the width and height of the results in pixels");
+                    size = new[] { 0, 0, 0 };
                 }
-                else if (Math.Max(size[0], size[1]) > MaxTextureSize)
+                else if (size.Max() > most || (is3D && (long)size[0] * size[1] * size[2] * 8 > int.MaxValue))
                 {
-                    AddProblem($"{TextureSizeName} is too large. The most is {MaxTextureSize}");
-                    size = new[] { 0, 0 };
+                    AddProblem(size.Max() > most ?
+                        $"{TextureSizeName} is too large. The most is {most}" :
+                        $"{TextureSizeName} is too large. There is not enough memory for all of the pixels");
+                    size = new[] { 0, 0, 0 };
                 }
             }
             _textureSize = size;
@@ -982,9 +1043,9 @@ namespace ghgl
         }
 
         // Size of the first texture from another GL Compute component
-        int[] FindInputTextureSize()
+        int[] FindInputTextureSize(bool is3D)
         {
-            foreach (var parameter in _program.Parameters.Where(p => p.ValueType == ShaderValueType.Texture2D))
+            foreach (var parameter in _program.Parameters.Where(p => p.ValueType == (is3D ? ShaderValueType.Texture3D : ShaderValueType.Texture2D)))
             {
                 if (HasInput(parameter.Name) && ComputeOutput.IsOutput(_inputs[parameter.Name][0], out string id))
                 {
@@ -999,12 +1060,14 @@ namespace ghgl
         bool UpdateTexture(ShaderParameter parameter)
         {
             var output = (TextureOutput)_outputs[parameter.Name];
+            int depth = parameter.ValueType == ShaderValueType.RWTexture3D ? _textureSize[2] : 0;
             if (output.Start != null) // keeps the size of its image
                 return Math.Max(output.Width, output.Height) <= MaxTextureSize;
-            if (output.Width != _textureSize[0] || output.Height != _textureSize[1])
+            if (output.Width != _textureSize[0] || output.Height != _textureSize[1] || output.Depth != depth)
                 _restart = true;
             output.Width = _textureSize[0];
             output.Height = _textureSize[1];
+            output.Depth = depth;
             return output.Width > 0;
         }
 
@@ -1025,8 +1088,44 @@ namespace ghgl
             var output = (BufferOutput)existing;
 
             Array start = null;
-            long count = (long)_counts[0] * _counts[1] * _counts[2];
-            if (HasInput(name))
+            string startId = null;
+            long count = _maximumCount > 0 ? _maximumCount : (long)_counts[0] * _counts[1] * _counts[2];
+            if (name == CounterName && _wrangle == null)
+            {
+                count = 1;
+                if (HasInput(name) || !HasIntegers(name))
+                {
+                    AddProblem(HasInput(name) ?
+                        $"{CounterName} can not have an input, because it is always 0 at the start" :
+                        $"{CounterName} needs to be declared as RWStructuredBuffer<uint> {CounterName}");
+                    return false;
+                }
+            }
+            if (_wrangle != null)
+            {
+                if (!IsPossibleSize(parameter, count))
+                    return false;
+                if (_wrangle.Find(name).IsInput)
+                {
+                    if (!HasInput(name))
+                    {
+                        AddProblem($"There is no data for '{name}'");
+                        return false;
+                    }
+                    var goo = _inputs[name];
+                    if (ComputeOutput.IsOutput(goo[0], out startId))
+                        _computeResults[name] = startId; // checks the type. The variable is set to another buffer before this runs
+                    else
+                    {
+                        if (goo.Count > 1 && goo.Count < count)
+                            goo = goo.Concat(Enumerable.Repeat(goo[goo.Count - 1], (int)count - goo.Count)).ToList();
+                        start = CreateElements(parameter, goo, (int)count);
+                        if (start == null)
+                            return false;
+                    }
+                }
+            }
+            else if (HasInput(name))
             {
                 var goo = _inputs[name];
                 if (ComputeOutput.IsOutput(goo[0], out _))
@@ -1047,11 +1146,13 @@ namespace ghgl
                 return false;
 
             // Moving a slider for something else does not start over
-            if (output.ElementCount != count || output.ElementSize != parameter.BufferElementSize || !SameElements(output.Start, start))
+            if (output.ElementCount != count || output.ElementSize != parameter.BufferElementSize ||
+                output.StartId != startId || !SameElements(output.Start, start))
                 _restart = true;
             output.ElementCount = (int)count;
             output.ElementSize = parameter.BufferElementSize;
             output.Start = start;
+            output.StartId = startId;
             return true;
         }
 
@@ -1067,15 +1168,16 @@ namespace ghgl
         bool UpdateVariable(ShaderParameter parameter)
         {
             string name = parameter.Name;
-            bool isTexture = parameter.ValueType == ShaderValueType.Texture2D;
+            bool isTexture = IsReadTexture(parameter);
             if ((isTexture || parameter.ValueType == ShaderValueType.StructuredBuffer) && name.StartsWith(PreviousPrefix, StringComparison.Ordinal))
             {
                 string outputName = name.Substring(PreviousPrefix.Length);
                 _outputs.TryGetValue(outputName, out Output output);
-                if (isTexture ? !(output is TextureOutput) : (output as BufferOutput)?.ElementSize != parameter.BufferElementSize)
+                bool is3D = parameter.ValueType == ShaderValueType.Texture3D;
+                if (isTexture ? !(output is TextureOutput written) || written.Depth > 0 != is3D : (output as BufferOutput)?.ElementSize != parameter.BufferElementSize)
                 {
                     AddProblem(isTexture ?
-                        $"'{name}' needs a RWTexture2D named '{outputName}'" :
+                        $"'{name}' needs a RW{parameter.ValueType} named '{outputName}'" :
                         $"'{name}' needs a RWStructuredBuffer named '{outputName}' with the same type");
                     return false;
                 }
@@ -1089,17 +1191,34 @@ namespace ghgl
                 return true;
             }
 
+            if (_wrangle != null && name.StartsWith(WrangleSource.ListLengthPrefix, StringComparison.Ordinal))
+                return true; // Run sets it
+            if (parameter.ValueType == ShaderValueType.StructuredBuffer && !HasInput(name) && _wrangle?.Find(name)?.DefaultValue != null)
+            {
+                // The default value is used, but shaders can not run without a buffer
+                return SetElements(_compute, name, CreateZero(parameter.BufferElementSize));
+            }
+
+            if (name == CountName && (_countId != null || parameter.ValueType == ShaderValueType.StructuredBuffer))
+            {
+                bool isBuffer = parameter.ValueType == ShaderValueType.StructuredBuffer;
+                if (isBuffer && _countId != null)
+                    return UpdateParameter(_compute, _textures, parameter, 0);
+                AddProblem(isBuffer ?
+                    $"{CountName} is a number, so it needs to be declared as uniform int {CountName}" :
+                    $"{CountName} comes from another component. Declare it as StructuredBuffer<uint> {CountName} and use {CountName}[0]");
+                return false;
+            }
+
             // Run sets the values of these
-<<<<<<< Updated upstream
-            if (name == CountName || name == StepName || name == TextureSizeName)
-=======
             if (name == CountName || name == StepName || name == TextureSizeName || (name == MaximumCountName && _maximumCount > 0) ||
                 (name == RepeatName && !HasInput(name)))
->>>>>>> Stashed changes
             {
                 if (SlangBuiltIn.FindComputeUniform(name).IsDeclaredAs(parameter))
                     return true;
                 if (name == CountName && (parameter.ValueType == ShaderValueType.Int2 || parameter.ValueType == ShaderValueType.Int3))
+                    return true;
+                if (name == TextureSizeName && parameter.ValueType == ShaderValueType.Int3)
                     return true;
                 AddProblem($"'{name}' needs to be declared as {SlangBuiltIn.FindComputeUniform(name).UniformDeclaration}");
                 return false;
@@ -1109,6 +1228,17 @@ namespace ghgl
             if (_frameTextures.TryGetValue(name, out string texture) && FrameTextures.IsComponentOutput(texture, out _))
                 AddProblem($"'{name}' can not use the output of a GL Shader component, because that is drawn later");
             return rc;
+        }
+
+        static Array CreateZero(int elementSize)
+        {
+            switch (elementSize)
+            {
+                case 4: return new float[1];
+                case 8: return new Point2f[1];
+                case 12: return new Point3f[1];
+                default: return new Vec4[1];
+            }
         }
 
         // Variables with a value that only exists while a view is drawn
@@ -1134,12 +1264,15 @@ namespace ghgl
         /// <returns>reason that it could not run, or null</returns>
         public string Run(DisplayPipeline display, DisplayTechnology technology, bool everyFrame)
         {
-            if (!_isValid)
+            if (!_isValid || _isCanceled)
                 return null;
 
             // Results are not copied to another display technology
             bool restart = _restart || _technology != technology;
             long upstreamVersion = _computeResults.Values.Sum(id => ComputeOutput.FindIteration(id)?._version ?? 0);
+            long startVersion = _outputs.Values.OfType<BufferOutput>().Where(o => o.StartId != null)
+                .Sum(o => ComputeOutput.FindIteration(o.StartId)?._version ?? 0);
+            restart = restart || startVersion != _startVersion;
             if (!everyFrame)
                 restart = restart || _dataChanged || upstreamVersion != _upstreamVersion;
             if (!restart && (!everyFrame || _hold))
@@ -1159,10 +1292,6 @@ namespace ghgl
             }
 
             // Wait for the results that this reads. Their component reports why there are none
-<<<<<<< Updated upstream
-            if (!SetComputeResults(_compute, _program, out string error))
-                return error;
-=======
             if (!SetComputeResults(_compute, _program.Parameters, out string error))
                 return error;
             foreach (var run in _runs)
@@ -1170,7 +1299,6 @@ namespace ghgl
                 if (run.CountId != null && FindCountBuffer(run.CountInput, run.CountId, out error) == null)
                     return error;
             }
->>>>>>> Stashed changes
 
             if (restart)
             {
@@ -1178,21 +1306,28 @@ namespace ghgl
                 {
                     if (!output.Value.SetStart())
                         return $"Could not create the results for '{output.Key}'";
+                    if (output.Value is BufferOutput buffer && buffer.StartId != null &&
+                        !buffer.SetUpstream((ShaderBuffer)ComputeOutput.FindResults(buffer.StartId), out error))
+                        return error;
                 }
                 _step = 0;
+                _startVersion = startVersion;
                 _restart = false;
                 _technology = technology;
             }
 
             foreach (var parameter in _program.Parameters)
             {
+                if (_wrangle != null && parameter.Name.StartsWith(WrangleSource.ListLengthPrefix, StringComparison.Ordinal))
+                    _compute.SetUniform(parameter.Name, ListLength(parameter.Name.Substring(WrangleSource.ListLengthPrefix.Length)));
                 switch (parameter.Name)
                 {
                     case TextureSizeName:
-                        _compute.SetUniformArray(TextureSizeName, 2, _textureSize);
+                        _compute.SetUniformArray(TextureSizeName, parameter.ValueType == ShaderValueType.Int3 ? 3 : 2,
+                            parameter.ValueType == ShaderValueType.Int3 ? _textureSize : new[] { _textureSize[0], _textureSize[1] });
                         break;
-                    case StepName:
-                        _compute.SetUniform(StepName, _step);
+                    case MaximumCountName when _maximumCount > 0:
+                        _compute.SetUniform(MaximumCountName, _maximumCount);
                         break;
                     case TimeDeltaName when !HasInput(TimeDeltaName):
                         _compute.SetUniform(TimeDeltaName, _step == 0 ? 0.0 :
@@ -1202,26 +1337,10 @@ namespace ghgl
             }
             if (display != null)
                 SetFrameTextures(_compute);
-            // Before SetVariables, which switches the results with the ones of the previous step
-            if (!SetGrids(_compute, display, technology, FindPreviousPoints, out error))
-                return error;
-            foreach (var output in _outputs)
-                output.Value.SetVariables(_compute, output.Key);
-
             _lastFrame = ComputeFrames.Number;
             _lastRunTime = now;
             if (display != null)
                 _lastDrawTime = now;
-<<<<<<< Updated upstream
-            bool success = display != null ?
-                _compute.Dispatch(display, _program, _groupCounts[0], _groupCounts[1], _groupCounts[2], out error) :
-                _compute.Dispatch(technology, _program, _groupCounts[0], _groupCounts[1], _groupCounts[2], out error);
-            if (!success)
-            {
-                _restart = true; // do not continue with results that were not calculated
-                _step = 0;
-                return error;
-=======
             var iterationCount = new[] { 1 };
             if (HasInput(IterationsName))
                 ReadIntegers(IterationsName, iterationCount);
@@ -1234,17 +1353,13 @@ namespace ghgl
                     _step = 0;
                     return error;
                 }
->>>>>>> Stashed changes
             }
-            _step++;
             _version++;
             _upstreamVersion = upstreamVersion;
             _dataChanged = false;
             return null;
         }
 
-<<<<<<< Updated upstream
-=======
         // Every function once, or as often as its _repeat_ input says
         bool RunStep(DisplayPipeline display, DisplayTechnology technology, out string error)
         {
@@ -1344,19 +1459,14 @@ namespace ghgl
             }
         }
 
->>>>>>> Stashed changes
         // Without starting values every point is at the origin in the first step, and all of them
         // would be neighbors of each other. That can take long enough for the GPU to be reset.
         ShaderBuffer FindPreviousPoints(string name)
         {
             var output = (BufferOutput)_outputs[name];
-<<<<<<< Updated upstream
-            return _step == 0 && output.Start == null ? null : (ShaderBuffer)output.Results;
-=======
             if (_step == 0 && output.Upstream != null)
                 return output.Upstream;
             return !output.IsWritten && output.Start == null && output.StartId == null ? null : (ShaderBuffer)output.Results;
->>>>>>> Stashed changes
         }
 
         void SetCount(ShaderParameter parameter, int[] counts)

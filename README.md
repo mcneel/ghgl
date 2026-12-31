@@ -59,8 +59,6 @@ Slang samples are in `samples/slang`. These were made for Slang and are good one
 - `rain` - drops that land on a mesh, run down it and drip off. Uses a `Rhino::Mesh` input, and modules from Rhino for
   noise and lighting
 - `flock` - birds that fly in flocks and get away from a hawk that can be dragged. Uses a `Rhino::NeighborGrid`
-<<<<<<< Updated upstream
-=======
 - `scatter` - grass on a mesh, but not where it is steep or near a point that can be dragged. The GPU finds the places
   and counts them with `_counter`, which is connected to `_instanceCount`
 - `growth` - a solid that grows like a coral around a point that can be dragged. One GL Compute component writes a
@@ -72,7 +70,6 @@ Slang samples are in `samples/slang`. These were made for Slang and are good one
   see the air flow around it. Needs a fast graphics card. Lower the numbers for `_textureSize` when it is slow
 - `cloth` - a cloth that falls on a ball that can be dragged. `_iterations` is the number of steps for each frame, and
   `_repeat_HoldTogether` is how often the threads are corrected in each step
->>>>>>> Stashed changes
 
 The rest are copies of definitions in `samples`, `docs` and `src/tests`.
 Most of them also keep their GLSL code, so the two can be compared by changing the language. These do not, and show
@@ -176,9 +173,9 @@ The members of other structs are separate inputs with names like `material.color
 #### Compute shaders
 
 The GL Compute component runs a Slang function that is marked with `[shader("compute")]`. It writes to
-`RWStructuredBuffer` and `RWTexture2D` variables, and each of these is an output of the component. Connect an output
-to an input for a `StructuredBuffer` or `Texture2D` of a GL Shader or another GL Compute component. The results stay on the GPU,
-so a panel only shows text that identifies them. GL Read copies them.
+`RWStructuredBuffer`, `RWTexture2D` and `RWTexture3D` variables, and each of these is an output of the component. Connect
+an output to an input for a `StructuredBuffer`, `Texture2D` or `Texture3D` of a GL Shader or another GL Compute component.
+The results stay on the GPU, so a panel only shows text that identifies them. GL Read copies them.
 
 - An input with the name of a `RWStructuredBuffer` sets its starting values. They are 0 without one
 - The function is called once for each starting value. Add an input named `_count` to use another number. Two or
@@ -212,8 +209,6 @@ These are different for textures:
   step while writing to `RWTexture2D<float4> image`
 - (0,0) is the lower left, like in other images
 
-<<<<<<< Updated upstream
-=======
 A `RWTexture3D` works the same way, for example for the distance to a surface at every location in a box:
 
 - `_textureSize` needs three numbers, the width, height and depth. The most is 2048 in each direction, but memory runs
@@ -268,10 +263,9 @@ share the variables, and each one gets what the ones before it wrote.
   and `HoldTogether` in `cloth`
 - A `Rhino::NeighborGrid` is made once in every step, before the first function that uses it
 
->>>>>>> Stashed changes
 Connect an output to a GL Read component to use the results in other Grasshopper components. It returns a
 point for each result, and lists with the first, second, third and fourth number (X, Y, Z and W). Pixels of a
-texture are in rows from left to right, starting with the bottom row.
+texture are in rows from left to right, starting with the bottom row. A 3D texture has one slice after the other.
 
 - Grasshopper has to wait for the GPU, so leave it out when the results are only drawn
 - It reads the results when a solution runs. To follow a simulation, connect a Timer to the GL Compute component
@@ -280,8 +274,6 @@ texture are in rows from left to right, starting with the bottom row.
 - Code that uses values of a view, like `_worldToClip` or `_colorBuffer`, and code that reads images
   only runs while a view is drawn
 
-<<<<<<< Updated upstream
-=======
 #### Wrangles
 
 The GL Wrangle component only needs a function named `Main`. It runs once for each value in the lists that are
@@ -320,7 +312,6 @@ An input named `_iterations` also works for GL Compute.
 `src/tests` has definitions to open after a change. `compute_functions` has panels with the right numbers next to the ones
 that were calculated.
 
->>>>>>> Stashed changes
 #### Build and Publish
 
 - Until there is a RhinoCommon package for Rhino 9.4, a Debug build of Rhino is needed. See the comment in `src/ghgl.csproj`

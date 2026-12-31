@@ -16,14 +16,9 @@ using Rhino.Geometry;
 namespace ghgl
 {
     /// <summary>
-<<<<<<< Updated upstream
-    /// Runs a Slang compute function. There is an output for each RWStructuredBuffer and RWTexture2D in
-    /// the code, which can be connected to a StructuredBuffer or Texture2D of a GL Shader or another GL Compute component.
-=======
     /// Runs Slang compute functions, in the order that they are in the code. There is an output for each RWStructuredBuffer, RWTexture2D and
     /// RWTexture3D in the code, which can be connected to a StructuredBuffer, Texture2D or Texture3D of a GL Shader or
     /// another GL Compute component.
->>>>>>> Stashed changes
     /// It only runs while something that is drawn uses the results.
     /// </summary>
     [Guid("6B0E3C52-6C0B-4E0E-9D43-4B1D5F0A7C98")]
@@ -33,14 +28,7 @@ namespace ghgl
         GLSLEditorDialog _activeEditor;
         BoundingBox _inputBox = BoundingBox.Empty;
 
-        public GLComputeComponent()
-          : base("GL Compute", "GL Compute", "Calculate with a Slang compute shader. Connect the results to a GL Shader component to draw them", "Display", "Preview")
-        {
-            GlslifyPackage.Initialize(); // the editor uses this
-            _model.Language = ShaderLanguage.Slang;
-            _model.Slang.IsCompute = true;
-            _model.SlangCode =
-      @"// Results. Starting values come from the input with the same name
+        const string DefaultCode = @"// Results. Starting values come from the input with the same name
 RWStructuredBuffer<float4> position;
 
 uniform int _count;
@@ -61,10 +49,26 @@ void computeMain(uint3 id : SV_DispatchThreadID)
   position[id.x] = float4(c * p.x - s * p.y, s * p.x + c * p.y, p.z, 1);
 }
 ";
+
+        public GLComputeComponent()
+          : this("GL Compute", "GL Compute", "Calculate with a Slang compute shader. Connect the results to a GL Shader component to draw them", DefaultCode, false)
+        {
+        }
+
+        protected GLComputeComponent(string name, string nickname, string description, string code, bool isWrangle)
+          : base(name, nickname, description, "Display", "Preview")
+        {
+            GlslifyPackage.Initialize(); // the editor uses this
+            _model.Language = ShaderLanguage.Slang;
+            _model.Slang.IsCompute = true;
+            _model.Slang.IsWrangle = isWrangle;
+            _model.SlangCode = code;
             Compute = new ComputeShader(_model.Slang);
         }
 
         internal ComputeShader Compute { get; }
+
+        internal WrangleSource Wrangle => _model.Slang.Wrangle;
 
         /// <summary>
         /// Box around the inputs. Components that draw the results use this, because the location of
@@ -76,12 +80,14 @@ void computeMain(uint3 id : SV_DispatchThreadID)
         public override GH_Exposure Exposure => GH_Exposure.tertiary;
         public override bool IsPreviewCapable => false;
 
+        protected virtual string IconName => "GL_ComputeComponent_24x24.png";
+
         protected override System.Drawing.Bitmap Icon
         {
             get
             {
                 var assembly = System.Reflection.Assembly.GetExecutingAssembly();
-                var stream = assembly.GetManifestResourceStream("ghgl.resources.GL_ComputeComponent_24x24.png");
+                var stream = assembly.GetManifestResourceStream($"ghgl.resources.{IconName}");
                 return new System.Drawing.Bitmap(stream);
             }
         }
@@ -96,7 +102,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             pManager.AddParameter(CreateOutput("position"));
         }
 
-        static IGH_Param CreateOutput(string name)
+        protected static IGH_Param CreateOutput(string name)
         {
             var rc = new Param_String { Access = GH_ParamAccess.item, MutableNickName = false };
             SetOutputName(rc, name);
@@ -172,29 +178,33 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             _inputBox = GLShaderComponentBase.GetInputBox(this);
             // Parameters can not change during a solution. Wait for the editor to close, because
             // wires would be lost when a name is only half typed
-            if (_activeEditor == null && !HasRightOutputs())
+            if (_activeEditor == null && !HasRightParameters())
             {
                 OnPingDocument()?.ScheduleSolution(1, document =>
                 {
-                    if (UpdateOutputs())
-                        ExpireSolution(false);
+                    if (_activeEditor != null || HasRightParameters())
+                        return;
+                    UpdateParameters();
+                    ExpireSolution(false);
                 });
             }
             base.AfterSolveInstance();
         }
 
-        bool HasRightOutputs()
+        /// <summary>true if the inputs and outputs are the ones that the code needs</summary>
+        protected virtual bool HasRightParameters()
         {
             var names = Compute.Outputs.Select(p => p.Name).ToList();
             // Keep them when the code does not compile
             return names.Count == 0 || names.SequenceEqual(Params.Output.Select(p => p.NickName));
         }
 
-        bool UpdateOutputs()
+        /// <summary>Called when HasRightParameters is false</summary>
+        protected virtual void UpdateParameters()
         {
-            if (_activeEditor != null || HasRightOutputs())
-                return false;
             var names = Compute.Outputs.Select(p => p.Name).ToList();
+            if (names.Count == 0)
+                return; // the code does not compile
             var unused = Params.Output.Where(p => !names.Contains(p.NickName)).ToList();
             var outputs = new List<IGH_Param>();
             foreach (string name in names)
@@ -220,7 +230,6 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             Params.Output.Clear();
             Params.Output.AddRange(outputs);
             Params.OnParametersChanged();
-            return true;
         }
 
         /// <summary>
@@ -301,6 +310,16 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             parent.DropDown.Items.Add(tsi);
         }
 
+        protected bool IsEditorOpen => _activeEditor != null;
+
+        protected void ReplaceCode(string code)
+        {
+            RecordUndoEvent("Replace code");
+            _model.SlangCode = code;
+            OnPingDocument()?.Modified();
+            ExpireSolution(true);
+        }
+
         void OpenEditor()
         {
             if (_activeEditor != null)
@@ -329,9 +348,9 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             _activeEditor.Show();
         }
 
-        public bool CanInsertParameter(GH_ParameterSide side, int index) => side == GH_ParameterSide.Input;
+        public virtual bool CanInsertParameter(GH_ParameterSide side, int index) => side == GH_ParameterSide.Input;
 
-        public bool CanRemoveParameter(GH_ParameterSide side, int index) => side == GH_ParameterSide.Input;
+        public virtual bool CanRemoveParameter(GH_ParameterSide side, int index) => side == GH_ParameterSide.Input;
 
         public IGH_Param CreateParameter(GH_ParameterSide side, int index)
         {
@@ -348,7 +367,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
 
         public bool DestroyParameter(GH_ParameterSide side, int index) => true;
 
-        public void VariableParameterMaintenance()
+        public virtual void VariableParameterMaintenance()
         {
             foreach (var param in Params.Input)
             {

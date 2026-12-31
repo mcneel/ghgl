@@ -18,7 +18,7 @@ namespace ghgl
         readonly List<string> _problems = new List<string>();
         /// <summary>Names of Texture2D variables, and the copy of the frame that each one reads</summary>
         protected readonly Dictionary<string, string> _frameTextures = new Dictionary<string, string>();
-        /// <summary>Names of StructuredBuffer and Texture2D variables, and the result of a GL Compute component that each one reads</summary>
+        /// <summary>Names of StructuredBuffer, Texture2D and Texture3D variables, and the result of a GL Compute component that each one reads</summary>
         protected readonly Dictionary<string, string> _computeResults = new Dictionary<string, string>();
         protected Dictionary<string, List<IGH_Goo>> _inputs = new Dictionary<string, List<IGH_Goo>>();
         protected string _folder;
@@ -35,7 +35,8 @@ namespace ghgl
         public const string NeighborRadiusName = "_neighborRadius";
         /// <summary>
         /// Start of the name of a Rhino::NeighborGrid with what a compute function wrote in the
-        /// previous step. For example _neighbors_position for a RWStructuredBuffer named position.
+        /// previous step. For example _neighbors_position for a RWStructuredBuffer named position. For a
+        /// StructuredBuffer it has the points in that.
         /// </summary>
         public const string NeighborsPrefix = "_neighbors_";
 
@@ -44,6 +45,7 @@ namespace ghgl
             public readonly GpuNeighborGrid Grid = new GpuNeighborGrid();
             public readonly ShaderBuffer Points = new ShaderBuffer(); // for a list of points
             public int PointCount; // in Points
+            public bool IsOutput; // made from the results of the previous step
             public string ResultId; // for the results of a GL Compute component. See ComputeOutput
             public DisplayTechnology Technology = DisplayTechnology.None; // that it was built for, or None when it has to be built
             public long Version; // of the results that it was built from
@@ -95,8 +97,6 @@ namespace ghgl
             }
         }
 
-<<<<<<< Updated upstream
-=======
         /// <summary>Input with the most results, vertices or instances, when a count comes from a GL Compute component</summary>
         public const string MaximumCountName = "_maximumCount";
 
@@ -157,7 +157,6 @@ namespace ghgl
             return ComputeOutput.FindIteration(id)?.FindElementCount(ComputeOutput.FindName(id)) ?? 0;
         }
 
->>>>>>> Stashed changes
         /// <summary>
         /// Set the variables that read the results of GL Compute components. This has to be done
         /// every time, because the results can move to another buffer or texture.
@@ -173,20 +172,20 @@ namespace ghgl
             {
                 if (!_computeResults.TryGetValue(parameter.Name, out string id))
                     continue;
-                bool isTexture = parameter.ValueType == ShaderValueType.Texture2D;
                 var results = ComputeOutput.FindResults(id);
                 if (results == null)
                     return false;
-                if (isTexture != results is ShaderTexture)
+                // A GL Wrangle component can also start with these results and then write to its own copy
+                string type = parameter.ValueType == ShaderValueType.RWStructuredBuffer ? "StructuredBuffer" : parameter.ValueType.ToString();
+                string written = DescribeResults(results);
+                if (written != "RW" + type)
                 {
-                    error = isTexture ?
-                        $"'{parameter.Name}' is a Texture2D, but the GL Compute component writes a RWStructuredBuffer. Declare it as a StructuredBuffer" :
-                        $"'{parameter.Name}' is a StructuredBuffer, but the GL Compute component writes a RWTexture2D. Declare it as a Texture2D";
+                    error = $"'{parameter.Name}' is a {type}, but the GL Compute component writes a {written}. Declare it as a {written.Substring(2)}";
                     return false;
                 }
-                if (isTexture)
+                if (results is ShaderTexture texture)
                 {
-                    values.SetTexture(parameter.Name, (ShaderTexture)results);
+                    values.SetTexture(parameter.Name, texture);
                     continue;
                 }
                 var buffer = (ShaderBuffer)results;
@@ -290,13 +289,8 @@ namespace ghgl
                 grid.Technology = DisplayTechnology.None;
                 grid.ResultId = null;
                 grid.PointCount = 0;
+                grid.IsOutput = false;
 
-<<<<<<< Updated upstream
-                if (name.StartsWith(NeighborsPrefix, StringComparison.Ordinal))
-                {
-                    string output = name.Substring(NeighborsPrefix.Length);
-                    if (!program.Parameters.Any(p => p.Name == output && p.ValueType == ShaderValueType.RWStructuredBuffer &&
-=======
                 string inputName = name;
                 string output = name.StartsWith(NeighborsPrefix, StringComparison.Ordinal) ? name.Substring(NeighborsPrefix.Length) : null;
                 if (output != null && parameters.Any(p => p.Name == output && p.ValueType == ShaderValueType.StructuredBuffer))
@@ -305,7 +299,6 @@ namespace ghgl
                 {
                     grid.IsOutput = true;
                     if (!parameters.Any(p => p.Name == output && p.ValueType == ShaderValueType.RWStructuredBuffer &&
->>>>>>> Stashed changes
                         (p.BufferElementType == ShaderValueType.Float3 || p.BufferElementType == ShaderValueType.Float4)))
                     {
                         AddProblem($"'{name}' needs a RWStructuredBuffer named '{output}' with float3 or float4 elements");
@@ -314,12 +307,12 @@ namespace ghgl
                     continue;
                 }
 
-                if (!HasInput(name))
+                if (!HasInput(inputName))
                 {
-                    AddProblem($"There are no points for '{name}'"); // nothing is found then
+                    AddProblem($"There are no points for '{inputName}'"); // nothing is found then
                     continue;
                 }
-                var goo = _inputs[name];
+                var goo = _inputs[inputName];
                 if (ComputeOutput.IsOutput(goo[0], out string id))
                 {
                     grid.ResultId = id;
@@ -359,7 +352,7 @@ namespace ghgl
                 var points = grid.Points;
                 int count = grid.PointCount;
                 long version = 0;
-                bool isOutput = item.Key.StartsWith(NeighborsPrefix, StringComparison.Ordinal);
+                bool isOutput = grid.IsOutput;
                 if (isOutput)
                 {
                     points = findOutput?.Invoke(item.Key.Substring(NeighborsPrefix.Length));
@@ -374,7 +367,7 @@ namespace ghgl
                     points = results as ShaderBuffer;
                     if (points == null)
                     {
-                        error = $"'{item.Key}' needs points, but the GL Compute component writes a RWTexture2D";
+                        error = $"'{item.Key}' needs points, but the GL Compute component writes a {DescribeResults(results)}";
                         return false;
                     }
                     count = points.ElementCount;
@@ -537,6 +530,15 @@ namespace ghgl
                         return true;
                     }
                     SetTexture(values, textures, name, goo[0]);
+                    return true;
+                case ShaderValueType.Texture3D:
+                    if (ComputeOutput.IsOutput(goo[0], out string volumeId))
+                        _computeResults[name] = volumeId;
+                    else
+                    {
+                        values.RemoveValue(name); // reads as 0
+                        AddProblem($"'{name}' is a Texture3D, which has to come from the RWTexture3D of a GL Compute component");
+                    }
                     return true;
                 case ShaderValueType.StructuredBuffer:
                     if (ComputeOutput.IsOutput(goo[0], out string id))
